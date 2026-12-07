@@ -1,0 +1,299 @@
+# ==============================================================================
+# Doable — Docker Compose for Dokploy (https://dokploy.com)
+# ==============================================================================
+# Dokploy → Create Service → Compose → Provider: Git (this repo)
+#   Compose Path : ./deployment/docker/docker-compose.dokploy.yml
+#   Environment  : paste deployment/docker/.env.dokploy.example (essentials);
+#                  add lines from .env.dokploy.optional.example as needed
+#   Domains tab  : leave EMPTY — routing is declared by the Traefik labels on
+#                  the `caddy` service below, driven by DOABLE_DOMAIN.
+# Full guide: deployment/docker/dokploy.md
+#
+# How this differs from docker-compose.yml (local / VPS with its own TLS):
+#   * No host ports (80/443 belong to Dokploy's Traefik). TLS is terminated by
+#     Traefik; the in-stack Caddy only does path routing over plain HTTP on the
+#     docker network (Caddyfile.dokploy).
+#   * No container_name (lets Dokploy namespace / redeploy / isolate the stack).
+#   * Public URLs are derived from DOABLE_DOMAIN, so a single env var is enough;
+#     every NEXT_PUBLIC_* / CORS_ORIGINS can still be overridden explicitly.
+#   * Env vars — two layers, both fed by the Dokploy "Environment" tab:
+#       1. Compose interpolation: Dokploy writes the tab to `.env` next to this
+#          file, so ${VAR} below resolves from it (docker compose does this
+#          automatically).
+#       2. Container env: `.env` is also attached to `api` through `env_file`,
+#          so ANY app variable (OAUTH_<INTEGRATION>_CLIENT_ID/SECRET, STRIPE_*,
+#          *_API_KEY, ELEVENLABS_*, INTEGRATIONS_OAUTH_REDIRECT_URI, ...) set in
+#          Dokploy reaches the app without being listed here. The api looks the
+#          OAUTH_* names up dynamically, so they cannot be enumerated in YAML.
+#     Explicit `environment:` entries win over `env_file`.
+#
+# Build vs prebuilt: this file builds from source (Dokploy runs
+# `docker compose up -d --build`). To use the published images instead, replace
+# each `build:` block with
+#   image: ghcr.io/doable-me/doable-<api|ws|web|migrate>:${DOABLE_IMAGE_TAG:-latest}
+# ==============================================================================
+
+services:
+  # --- PostgreSQL with pgvector ---
+  postgres:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-doable}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in the Dokploy Environment tab}
+      POSTGRES_DB: ${POSTGRES_DB:-doable}
+      # Password of the runtime-only doable_app role (created by 02-roles.sh on
+      # FIRST volume init; changing it later does not alter the existing role).
+      DOABLE_APP_PASSWORD: ${DOABLE_APP_PASSWORD:?Set DOABLE_APP_PASSWORD in the Dokploy Environment tab}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+      - ./02-roles.sh:/docker-entrypoint-initdb.d/02-roles.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-doable} -d ${POSTGRES_DB:-doable}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+
+  # --- Database migrations (one-shot; owner role = DDL) ---
+  migrate:
+    build:
+      context: ../..
+      dockerfile: deployment/docker/Dockerfile
+      target: migrate
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-doable}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-doable}
+    restart: "no"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  # --- API server (Hono) ---
+  api:
+    build:
+      context: ../..
+      dockerfile: deployment/docker/Dockerfile
+      target: api
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    # Every variable defined in the Dokploy Environment tab -> api container.
+    # `required: false` keeps `docker compose config` working outside Dokploy.
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      # ── Least privilege: env_file hands the api the WHOLE .env, including
+      # the Postgres owner/superuser credentials. The api never needs them
+      # (it connects as doable_app), so blank them to keep the role split in
+      # 02-roles.sh meaningful. Explicit entries override env_file.
+      POSTGRES_USER: ""
+      POSTGRES_PASSWORD: ""
+      POSTGRES_DB: ""
+      DOABLE_APP_PASSWORD: ""
+
+      DATABASE_URL: postgres://doable_app:${DOABLE_APP_PASSWORD}@postgres:5432/${POSTGRES_DB:-doable}
+      DATABASE_POOL_SIZE: ${DATABASE_POOL_SIZE:-20}
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in the Dokploy Environment tab}
+      JWT_ISSUER: ${JWT_ISSUER:-doable}
+      JWT_ACCESS_TOKEN_EXPIRES_IN: ${JWT_ACCESS_TOKEN_EXPIRES_IN:-15m}
+      JWT_REFRESH_TOKEN_EXPIRES_IN: ${JWT_REFRESH_TOKEN_EXPIRES_IN:-7d}
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY:?Set ENCRYPTION_KEY in the Dokploy Environment tab}
+      DOABLE_KEK: ${DOABLE_KEK:?Set DOABLE_KEK in the Dokploy Environment tab (openssl rand -base64 32)}
+      INTERNAL_SECRET: ${INTERNAL_SECRET:?Set INTERNAL_SECRET in the Dokploy Environment tab}
+      API_PORT: 4000
+      API_HOST: 0.0.0.0
+      WS_PORT: 4001
+      WS_HOST: 0.0.0.0
+      WS_INTERNAL_URL: http://ws:4001
+      API_URL: http://api:4000
+      # Public URL contract — derived from DOABLE_DOMAIN unless overridden.
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-https://${DOABLE_DOMAIN}/api}
+      NEXT_PUBLIC_WS_URL: ${NEXT_PUBLIC_WS_URL:-wss://${DOABLE_DOMAIN}/ws}
+      NEXT_PUBLIC_APP_URL: ${NEXT_PUBLIC_APP_URL:-https://${DOABLE_DOMAIN}}
+      CORS_ORIGINS: ${CORS_ORIGINS:-https://${DOABLE_DOMAIN}}
+      # OAuth redirect URIs (same values setup.sh writes). Without them the api
+      # falls back to http://localhost:4000/... and GitHub/Google reject the
+      # login. Register https://<DOABLE_DOMAIN>/api/oauth/github/ at GitHub.
+      GITHUB_REDIRECT_URI: ${GITHUB_REDIRECT_URI:-${NEXT_PUBLIC_API_URL:-https://${DOABLE_DOMAIN}/api}/oauth/github/login/callback}
+      GITHUB_COPILOT_REDIRECT_URI: ${GITHUB_COPILOT_REDIRECT_URI:-${NEXT_PUBLIC_API_URL:-https://${DOABLE_DOMAIN}/api}/oauth/github/copilot/callback}
+      GITHUB_REPO_REDIRECT_URI: ${GITHUB_REPO_REDIRECT_URI:-${NEXT_PUBLIC_API_URL:-https://${DOABLE_DOMAIN}/api}/oauth/github/repo/callback}
+      GOOGLE_REDIRECT_URI: ${GOOGLE_REDIRECT_URI:-${NEXT_PUBLIC_API_URL:-https://${DOABLE_DOMAIN}/api}/auth/google/callback}
+      MCP_OAUTH_REDIRECT_URI: ${MCP_OAUTH_REDIRECT_URI:-${NEXT_PUBLIC_API_URL:-https://${DOABLE_DOMAIN}/api}/connectors/mcp-oauth/callback}
+      NODE_ENV: ${NODE_ENV:-production}
+      PROJECTS_ROOT: ./projects
+      # Published sites (path topology): written here, served by caddy at /sites/<slug>/.
+      SITES_DIR: /data/sites
+      PUBLISH_BASE_URL: ${PUBLISH_BASE_URL:-${NEXT_PUBLIC_APP_URL:-https://${DOABLE_DOMAIN}}}
+      PUBLISH_MODE: ${PUBLISH_MODE:-}
+      DOABLE_APP_DB_ENABLED: ${DOABLE_APP_DB_ENABLED:-1}
+      DOABLE_APP_DB_MEMORY_MB: ${DOABLE_APP_DB_MEMORY_MB:-128}
+      DOABLE_APP_DB_MAX_WORKERS: ${DOABLE_APP_DB_MAX_WORKERS:-32}
+      DOABLE_APP_DB_QUERY_TIMEOUT_MS: ${DOABLE_APP_DB_QUERY_TIMEOUT_MS:-5000}
+      DOABLE_APP_DB_IDLE_MS: ${DOABLE_APP_DB_IDLE_MS:-600000}
+      DOABLE_APP_AI_ENABLED: ${DOABLE_APP_AI_ENABLED:-1}
+      # AI subprocess sandbox: off by default (needs SYS_ADMIN + seccomp
+      # relaxations — see docker-compose.sandbox.yml; not togglable by env only).
+      DOABLE_HARDENING: ${DOABLE_HARDENING:-off}
+      DOABLE_HARDENING_LEVEL: ${DOABLE_HARDENING_LEVEL:-off}
+      DOABLE_SANDBOX_INSTALL: ${DOABLE_SANDBOX_INSTALL:-0}
+    volumes:
+      - api_projects:/app/services/api/projects
+      - api_thumbnails:/app/services/api/thumbnails
+      - doable_sites:/data/sites
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  # --- WebSocket server (Yjs CRDT) ---
+  # No env_file on purpose: ws only needs a small, known set of variables.
+  ws:
+    build:
+      context: ../..
+      dockerfile: deployment/docker/Dockerfile
+      target: ws
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4001/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      DATABASE_URL: postgres://doable_app:${DOABLE_APP_PASSWORD}@postgres:5432/${POSTGRES_DB:-doable}
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in the Dokploy Environment tab}
+      JWT_ISSUER: ${JWT_ISSUER:-doable}
+      INTERNAL_SECRET: ${INTERNAL_SECRET:?Set INTERNAL_SECRET in the Dokploy Environment tab}
+      DOABLE_KEK: ${DOABLE_KEK:?Set DOABLE_KEK in the Dokploy Environment tab (openssl rand -base64 32)}
+      WS_PORT: 4001
+      WS_HOST: 0.0.0.0
+      API_URL: http://api:4000
+      NODE_ENV: ${NODE_ENV:-production}
+      WS_ALLOWED_ORIGINS: ${WS_ALLOWED_ORIGINS:-${CORS_ORIGINS:-https://${DOABLE_DOMAIN}}}
+      REDIS_URL: ${REDIS_URL:-}
+      TRACING_LEVEL: ${TRACING_LEVEL:-off}
+      TRACING_SAMPLE_RATIO: ${TRACING_SAMPLE_RATIO:-0.05}
+      # Shared db-layer feature flags: must match the api (both compare to "1").
+      DOABLE_ENVELOPE_ENCRYPTION: ${DOABLE_ENVELOPE_ENCRYPTION:-}
+      DOABLE_ENCRYPT_AI_MESSAGES: ${DOABLE_ENCRYPT_AI_MESSAGES:-}
+      DOABLE_PROJECTS_DIR: /app/services/ws/projects
+    volumes:
+      - ws_projects:/app/services/ws/projects
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  # --- Web frontend (Next.js) ---
+  # No env_file on purpose: the public-facing container gets no server secrets
+  # except INTERNAL_SECRET (needed by the /api/otlp proxy route).
+  # NEXT_PUBLIC_* are applied at container start by web-runtime-entrypoint.sh
+  # (placeholder sed on the bundle), so changing the domain needs a restart,
+  # not a rebuild.
+  web:
+    build:
+      context: ../..
+      dockerfile: deployment/docker/Dockerfile
+      target: web
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+      ws:
+        condition: service_healthy
+    environment:
+      API_INTERNAL_URL: http://api:4000
+      API_URL: http://api:4000
+      INTERNAL_SECRET: ${INTERNAL_SECRET:?Set INTERNAL_SECRET in the Dokploy Environment tab}
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-https://${DOABLE_DOMAIN}/api}
+      NEXT_PUBLIC_WS_URL: ${NEXT_PUBLIC_WS_URL:-wss://${DOABLE_DOMAIN}/ws}
+      NEXT_PUBLIC_APP_URL: ${NEXT_PUBLIC_APP_URL:-https://${DOABLE_DOMAIN}}
+      NEXT_PUBLIC_TRACING_LEVEL: ${NEXT_PUBLIC_TRACING_LEVEL:-}
+      NEXT_PUBLIC_ENV: ${NEXT_PUBLIC_ENV:-}
+      HOSTNAME: 0.0.0.0
+      PORT: 3000
+      NODE_ENV: ${NODE_ENV:-production}
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  # --- Caddy: internal path router (HTTP only; Traefik terminates TLS) ---
+  # Dokploy's Traefik -> caddy:80 -> { /api -> api, /ws -> ws, /sites -> static,
+  # /auth|/oauth|/preview|/__doable -> api, everything else -> web }.
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    volumes:
+      - ./Caddyfile.dokploy:/etc/caddy/Caddyfile:ro
+      - doable_sites:/srv/sites:ro
+    depends_on:
+      api:
+        condition: service_healthy
+      ws:
+        condition: service_healthy
+      web:
+        condition: service_started
+    networks:
+      - default
+      - dokploy-network
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=dokploy-network
+      # HTTPS router
+      - traefik.http.routers.${DOABLE_ROUTER_NAME:-doable}-websecure.rule=Host(`${DOABLE_DOMAIN:?Set DOABLE_DOMAIN (public hostname, no scheme) in the Dokploy Environment tab}`)
+      - traefik.http.routers.${DOABLE_ROUTER_NAME:-doable}-websecure.entrypoints=websecure
+      - traefik.http.routers.${DOABLE_ROUTER_NAME:-doable}-websecure.tls=true
+      - traefik.http.routers.${DOABLE_ROUTER_NAME:-doable}-websecure.tls.certresolver=${DOABLE_CERT_RESOLVER:-letsencrypt}
+      - traefik.http.routers.${DOABLE_ROUTER_NAME:-doable}-websecure.service=${DOABLE_ROUTER_NAME:-doable}
+      # HTTP -> HTTPS redirect
+      - traefik.http.routers.${DOABLE_ROUTER_NAME:-doable}-web.rule=Host(`${DOABLE_DOMAIN}`)
+      - traefik.http.routers.${DOABLE_ROUTER_NAME:-doable}-web.entrypoints=web
+      - traefik.http.routers.${DOABLE_ROUTER_NAME:-doable}-web.middlewares=${DOABLE_ROUTER_NAME:-doable}-redirect
+      - traefik.http.middlewares.${DOABLE_ROUTER_NAME:-doable}-redirect.redirectscheme.scheme=https
+      - traefik.http.middlewares.${DOABLE_ROUTER_NAME:-doable}-redirect.redirectscheme.permanent=true
+      # Backend
+      - traefik.http.services.${DOABLE_ROUTER_NAME:-doable}.loadbalancer.server.port=80
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+
+networks:
+  # Created by Dokploy; shared with its Traefik instance.
+  dokploy-network:
+    external: true
+
+volumes:
+  postgres_data:
+  api_projects:
+  api_thumbnails:
+  ws_projects:
+  doable_sites:
