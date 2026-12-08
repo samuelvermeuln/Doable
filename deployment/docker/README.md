@@ -354,6 +354,11 @@ ingress rule should point at `https://localhost:443` (HTTPS with
 "No TLS Verify" enabled, because Caddy serves internal self-signed
 on the origin side).
 
+If the Doable **API runs in Docker but `cloudflared` is installed on the host**, the
+setup wizard cannot see the host's binary/systemd from inside the container. Declare
+it with `CLOUDFLARE_TUNNEL_MODE=external-host` and install the read-only agent
+(`deployment/cloudflare-tunnel-agent`) — see [`docs/CLOUDFLARE_TUNNEL.md`](../../docs/CLOUDFLARE_TUNNEL.md).
+
 ### Caddy can't fetch Let's Encrypt cert
 
 LE needs port 80 reachable from the internet for the HTTP-01

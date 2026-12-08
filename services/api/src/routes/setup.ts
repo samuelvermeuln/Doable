@@ -13,8 +13,6 @@
 
 import { Hono } from "hono";
 import { z } from "zod";
-import { spawn } from "node:child_process";
-import { promises as fs } from "node:fs";
 import { authMiddleware, type AuthEnv } from "../middleware/auth.js";
 import { platformAdminMiddleware } from "../middleware/platform-admin.js";
 import {
@@ -30,6 +28,7 @@ import { DOABLE_APP_AI_DEFAULT_EMBED_DIMS } from "../ai/runtime-config.js";
 import { OAUTH_PROVIDERS, type OAuthProviderDef } from "../lib/llm-oauth/registry.js";
 import { startLogin, completeLogin, OAuthFlowError, type OAuthTokens } from "../lib/llm-oauth/flow.js";
 import { saveCredentials } from "../lib/llm-oauth/store.js";
+import { collectTunnelStatus, decideTunnelChoice } from "../lib/cloudflare-tunnel/index.js";
 
 export const setupRoutes = new Hono<AuthEnv>({ strict: false });
 
@@ -865,78 +864,55 @@ setupRoutes.post("/signup-policy", async (c) => {
 });
 
 // ─── GET /api/setup/cloudflare/status ─────────────────────────────────────
-// Server-side because cloudflared is a systemd service on the API host —
-// the browser cannot probe it directly. Every probe falls back to a safe
-// default so a missing tool never 500s the wizard.
-async function probeBinary(cmd: string): Promise<boolean> {
-  return new Promise((resolve) => {
-    const child = spawn("which", [cmd], { stdio: "ignore" });
-    child.on("close", (code) => resolve(code === 0));
-    child.on("error", () => resolve(false));
-  });
-}
-
-async function probeServiceActive(service: string): Promise<boolean> {
-  return new Promise((resolve) => {
-    const child = spawn("systemctl", ["is-active", service], { stdio: ["ignore", "pipe", "ignore"] });
-    let out = "";
-    child.stdout?.on("data", (d) => (out += d.toString()));
-    child.on("close", () => resolve(out.trim() === "active"));
-    child.on("error", () => resolve(false));
-  });
-}
-
+// Where the tunnel runs is NOT assumed: see lib/cloudflare-tunnel. The API may
+// be on the same host as cloudflared (bare-metal), talk to a cloudflared
+// container (docker), or ask a read-only agent on the host (external-host).
+// The legacy flat fields (binaryInstalled, serviceActive, …) are kept for
+// older clients; new clients read `status`.
 setupRoutes.get("/cloudflare/status", async (c) => {
-  const [binaryInstalled, serviceActive, configExists] = await Promise.all([
-    probeBinary("cloudflared"),
-    probeServiceActive("cloudflared"),
-    fs
-      .access("/etc/cloudflared/config.yml")
-      .then(() => true)
-      .catch(() => false),
-  ]);
-
-  let tunnelId: string | null = null;
-  let tunnelHostname: string | null = null;
-  if (configExists) {
-    try {
-      const cfg = await fs.readFile("/etc/cloudflared/config.yml", "utf-8");
-      const idMatch = cfg.match(/^\s*tunnel:\s*([0-9a-f-]{36})\s*$/im);
-      if (idMatch && idMatch[1]) tunnelId = idMatch[1];
-      const hostMatch = cfg.match(/^\s*hostname:\s*([^\s]+)\s*$/m);
-      if (hostMatch && hostMatch[1]) tunnelHostname = hostMatch[1];
-    } catch {
-      // ignore read errors — fall through with nulls
-    }
-  }
+  const status = await collectTunnelStatus({ requestHeaders: c.req.raw.headers });
 
   const skipChoice = await getConfig("setup.cloudflare_skip");
   const skipped = skipChoice === true || skipChoice === "true";
+  const ackChoice = await getConfig("setup.cloudflare_external_ack");
+  const acknowledged = ackChoice === true || ackChoice === "true";
 
+  const ok = (s: { state: string }) => s.state === "ok";
   return c.json({
-    binaryInstalled,
-    serviceActive,
-    tunnelConfigured: configExists,
-    tunnelId,
-    tunnelHostname,
+    status,
     skipped,
-    nextAction: !binaryInstalled
-      ? "install_cloudflared"
-      : !configExists
-      ? "login_to_cloudflare"
-      : !serviceActive
-      ? "start_cloudflared_service"
-      : "configured",
+    acknowledged,
     loginUrl: "https://dash.cloudflare.com/?to=/:account/networks/tunnels",
+    // ── legacy fields ──
+    binaryInstalled: ok(status.checks.binary),
+    serviceActive: ok(status.checks.service),
+    tunnelConfigured: ok(status.checks.config),
+    tunnelId: status.tunnel.id,
+    tunnelHostname: status.tunnel.hostnames[0] ?? null,
+    nextAction: status.connected
+      ? "configured"
+      : status.state === "not_installed"
+      ? "install_cloudflared"
+      : status.state === "stopped"
+      ? "start_cloudflared_service"
+      : "login_to_cloudflare",
   });
 });
 
 // ─── POST /api/setup/cloudflare ───────────────────────────────────────────
-// Persist the operator's Cloudflare wizard choice. Two flows:
-//   { action: "skip" }                  — operator chose direct ports 80/443
-//   { action: "use_tunnel" }            — operator confirmed tunnel posture
+// Persist the operator's Cloudflare wizard choice. Flows:
+//   { action: "skip" }                              — direct ports 80/443
+//   { action: "use_tunnel" }                        — only when the tunnel is
+//                                                      VERIFIED connected
+//   { action: "use_tunnel", acknowledgeUnverified } — tunnel the API cannot
+//                                                      verify (external host /
+//                                                      container); explicit
+//                                                      operator statement, audited
+// The server re-checks the live state: a client cannot claim "use_tunnel"
+// for a tunnel that is not there.
 const cloudflareChoiceSchema = z.object({
   action: z.enum(["skip", "use_tunnel"]),
+  acknowledgeUnverified: z.boolean().optional(),
 });
 
 setupRoutes.post("/cloudflare", async (c) => {
@@ -944,17 +920,33 @@ setupRoutes.post("/cloudflare", async (c) => {
   if (!parsed.success) {
     return c.json({ error: "Validation failed", details: parsed.error.flatten().fieldErrors }, 400);
   }
-  const { action } = parsed.data;
+  const { action, acknowledgeUnverified } = parsed.data;
   const userId = c.get("userId");
 
+  let acknowledged = false;
+  let verifiedState: string | null = null;
+  if (action === "use_tunnel") {
+    const status = await collectTunnelStatus({ requestHeaders: c.req.raw.headers });
+    verifiedState = status.state;
+    const decision = decideTunnelChoice(status, acknowledgeUnverified === true);
+    if (!decision.ok) {
+      return c.json(
+        { error: "Tunnel is not verified as connected", state: status.state, canAcknowledge: status.canAcknowledge },
+        409,
+      );
+    }
+    acknowledged = decision.acknowledged;
+  }
+
   await setConfig("setup.cloudflare_skip", action === "skip", { updatedBy: userId });
+  await setConfig("setup.cloudflare_external_ack", acknowledged, { updatedBy: userId });
 
   recordAdminAction(c, {
     action: "setup_save_cloudflare_choice",
-    details: { action },
+    details: { action, acknowledgedUnverified: acknowledged, verifiedState },
   }).catch(() => {});
 
-  return c.json({ ok: true, action });
+  return c.json({ ok: true, action, acknowledged });
 });
 
 // ─── POST /api/setup/complete ─────────────────────────────────────────────

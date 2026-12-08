@@ -158,6 +158,11 @@ services:
       DOABLE_HARDENING: ${DOABLE_HARDENING:-off}
       DOABLE_HARDENING_LEVEL: ${DOABLE_HARDENING_LEVEL:-off}
       DOABLE_SANDBOX_INSTALL: ${DOABLE_SANDBOX_INSTALL:-0}
+    # Lets the api reach a cloudflared agent / metrics endpoint that runs on the
+    # HOST (CLOUDFLARE_TUNNEL_MODE=external-host) as http://host.docker.internal:PORT.
+    # Harmless when unused. See docs/CLOUDFLARE_TUNNEL.md.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - api_projects:/app/services/api/projects
       - api_thumbnails:/app/services/api/thumbnails
@@ -260,21 +265,38 @@ services:
       web:
         condition: service_started
     networks:
-      - default
-      - dokploy-network
+      default:
+      dokploy-network:
+        # Unique, stack-specific name on the shared network: lets a separate
+        # cloudflared container reach this Caddy directly (no Traefik hop)
+        # without colliding with other stacks that also have a `caddy` service.
+        aliases:
+          - ${DOABLE_CADDY_ALIAS:-doable-caddy}
     labels:
-      - traefik.enable=true
+      # DOABLE_TRAEFIK_ENABLE=false removes this stack from Traefik entirely
+      # (use it when a cloudflared sidecar talks to caddy:80 directly): there is
+      # then no public route for the domain at all.
+      - traefik.enable=${DOABLE_TRAEFIK_ENABLE:-true}
       - traefik.docker.network=dokploy-network
+      # ── Origin protection (per-router; never touches other Dokploy apps) ──
+      # Default allows everything (identical to before). For Cloudflare-Tunnel-
+      # only installs set DOABLE_ORIGIN_ALLOWED_SOURCES to the source address
+      # Traefik actually sees from cloudflared (find it with
+      # deployment/cloudflare/discover-origin-source.sh). Direct hits on the
+      # server IP with this Host header then get 403 from Traefik.
+      # Traefik < 2.10 only knows `ipwhitelist`: set DOABLE_ORIGIN_MIDDLEWARE=ipwhitelist.
+      - traefik.http.middlewares.${DOABLE_ROUTER_NAME:-doable}-origin.${DOABLE_ORIGIN_MIDDLEWARE:-ipallowlist}.sourcerange=${DOABLE_ORIGIN_ALLOWED_SOURCES:-0.0.0.0/0,::/0}
       # HTTPS router
       - traefik.http.routers.${DOABLE_ROUTER_NAME:-doable}-websecure.rule=Host(`${DOABLE_DOMAIN:?Set DOABLE_DOMAIN (public hostname, no scheme) in the Dokploy Environment tab}`)
       - traefik.http.routers.${DOABLE_ROUTER_NAME:-doable}-websecure.entrypoints=websecure
       - traefik.http.routers.${DOABLE_ROUTER_NAME:-doable}-websecure.tls=true
       - traefik.http.routers.${DOABLE_ROUTER_NAME:-doable}-websecure.tls.certresolver=${DOABLE_CERT_RESOLVER:-letsencrypt}
+      - traefik.http.routers.${DOABLE_ROUTER_NAME:-doable}-websecure.middlewares=${DOABLE_ROUTER_NAME:-doable}-origin
       - traefik.http.routers.${DOABLE_ROUTER_NAME:-doable}-websecure.service=${DOABLE_ROUTER_NAME:-doable}
-      # HTTP -> HTTPS redirect
+      # HTTP -> HTTPS redirect (also behind the allow-list)
       - traefik.http.routers.${DOABLE_ROUTER_NAME:-doable}-web.rule=Host(`${DOABLE_DOMAIN}`)
       - traefik.http.routers.${DOABLE_ROUTER_NAME:-doable}-web.entrypoints=web
-      - traefik.http.routers.${DOABLE_ROUTER_NAME:-doable}-web.middlewares=${DOABLE_ROUTER_NAME:-doable}-redirect
+      - traefik.http.routers.${DOABLE_ROUTER_NAME:-doable}-web.middlewares=${DOABLE_ROUTER_NAME:-doable}-origin,${DOABLE_ROUTER_NAME:-doable}-redirect
       - traefik.http.middlewares.${DOABLE_ROUTER_NAME:-doable}-redirect.redirectscheme.scheme=https
       - traefik.http.middlewares.${DOABLE_ROUTER_NAME:-doable}-redirect.redirectscheme.permanent=true
       # Backend
@@ -285,6 +307,39 @@ services:
       - ALL
     cap_add:
       - NET_BIND_SERVICE
+
+  # --- Cloudflare Tunnel sidecar (OPTIONAL — enable with COMPOSE_PROFILES=tunnel) ---
+  # Runs cloudflared as a container on this stack's network and forwards to
+  # caddy:80 directly, so no public port and no Traefik route are needed.
+  #   In the Dokploy Environment tab:
+  #     COMPOSE_PROFILES=tunnel
+  #     TUNNEL_TOKEN=<token of a remotely-managed tunnel>
+  #     DOABLE_TRAEFIK_ENABLE=false            # drop the public Traefik route
+  #     CLOUDFLARE_TUNNEL_MODE=docker
+  #     CLOUDFLARE_TUNNEL_METRICS_URL=http://cloudflared:20241
+  #   In Cloudflare (Zero Trust → Networks → Tunnels → Public hostname):
+  #     <DOABLE_DOMAIN>  ->  HTTP  caddy:80
+  # (`:-` not `:?` for the token: compose interpolates inactive profiles too.)
+  cloudflared:
+    profiles: ["tunnel"]
+    image: cloudflare/cloudflared:${CLOUDFLARED_VERSION:-latest}
+    restart: unless-stopped
+    command: tunnel --no-autoupdate --metrics 0.0.0.0:20241 run
+    environment:
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN:-}
+    healthcheck:
+      test: ["CMD", "cloudflared", "tunnel", "--metrics", "127.0.0.1:20241", "ready"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 20s
+    depends_on:
+      caddy:
+        condition: service_started
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
 
 networks:
   # Created by Dokploy; shared with its Traefik instance.

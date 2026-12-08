@@ -84,6 +84,20 @@ OAuth redirect URIs to register at providers:
   layered (Dokploy takes one compose file). To use it, merge its `cap_add` /
   `security_opt` / env into the `api` service of the Dokploy file.
 
+## Cloudflare Tunnel (optional)
+
+Works with the tunnel as a **sidecar container** (`COMPOSE_PROFILES=tunnel`), as a
+**separate compose service** (`docker-compose.cloudflared.yml`), or **installed on the
+host** (verified through a read-only agent, `deployment/cloudflare-tunnel-agent`). The
+`/setup` wizard shows which one it found and never asks you to reinstall a tunnel that
+already runs on the host.
+
+To stop people reaching the origin around Cloudflare **without closing 80/443 for the
+other apps on this Dokploy**, either drop the Traefik route (`DOABLE_TRAEFIK_ENABLE=false`
+with the sidecar) or set `DOABLE_ORIGIN_ALLOWED_SOURCES` (per-router allow-list; discover
+the value with `deployment/cloudflare/discover-origin-source.sh`, verify with
+`deployment/cloudflare/verify-origin.sh`). Full guide: [`docs/CLOUDFLARE_TUNNEL.md`](../../docs/CLOUDFLARE_TUNNEL.md).
+
 ## Smoke test
 
 ```bash

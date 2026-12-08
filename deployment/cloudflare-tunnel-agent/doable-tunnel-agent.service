@@ -1,0 +1,47 @@
+# Doable Cloudflare Tunnel status agent (read-only). See README.md.
+# Install: sudo ./install.sh   (copies this unit, creates the token, enables it)
+[Unit]
+Description=Doable Cloudflare Tunnel status agent (read-only)
+Documentation=file:///usr/local/lib/doable-tunnel-agent/README.md
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/lib/doable-tunnel-agent/doable-tunnel-agent.py
+# Bind the docker bridge gateway — reachable from containers, not from the
+# internet. Change in /etc/doable-tunnel-agent/agent.env if your bridge differs.
+EnvironmentFile=-/etc/doable-tunnel-agent/agent.env
+# Token handed over as a systemd credential (not an env var); the service user
+# cannot read the root-owned token file itself.
+LoadCredential=token:/etc/doable-tunnel-agent/token
+Restart=on-failure
+RestartSec=5
+
+# ── Sandbox: the agent only needs to read config.yml, run `systemctl is-*`
+#    and talk to localhost / the bridge. No root, no credentials, no writes.
+DynamicUser=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# /etc/cloudflared holds the tunnel credentials JSON (0600 root): keep the
+# directory listable for config.yml but give the agent no way to read secrets.
+InaccessiblePaths=/root /home
+
+[Install]
+WantedBy=multi-user.target

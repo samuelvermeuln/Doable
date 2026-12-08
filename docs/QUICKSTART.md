@@ -187,6 +187,11 @@ echo | openssl s_client -connect app.example.com:443 -servername app.example.com
 
 ## Shape B — Docker + Cloudflare Tunnel (recommended for production)
 
+> `cloudflared` can run on the host (below), as a container next to Doable, or — on
+> Dokploy — as a sidecar; the setup wizard verifies whichever you use. See
+> [`CLOUDFLARE_TUNNEL.md`](CLOUDFLARE_TUNNEL.md) for all layouts, the host agent and
+> how to stop direct access to the origin.
+
 In this mode the server has **zero public ports** — Cloudflare's
 network is the only ingress. The tunnel daemon (`cloudflared`)
 maintains an outbound connection to Cloudflare's edge and forwards
