@@ -94,6 +94,13 @@ async function cloneProviderToWorkspace(
     WHERE id = ${sourceProviderId}
   `;
   if (!source) return null;
+  // oauth providers: share the credential owner's tokens (no copy, see migration 103)
+  const [oauthMeta] = await sql<{ auth_type: string; credentials_owner: string }[]>`
+    SELECT auth_type, COALESCE(oauth_credentials_from, id) AS credentials_owner
+    FROM ai_providers WHERE id = ${sourceProviderId}
+  `;
+  const authType = oauthMeta?.auth_type === "oauth" ? "oauth" : "api_key";
+  const credsFrom = authType === "oauth" ? (oauthMeta?.credentials_owner ?? null) : null;
 
   if (source.workspace_id === targetWorkspaceId) return source.id;
 
@@ -107,6 +114,7 @@ async function cloneProviderToWorkspace(
     await sql`
       UPDATE ai_providers
       SET label = ${source.label}, is_valid = ${source.is_valid},
+          auth_type = ${authType}, oauth_credentials_from = ${credsFrom},
           encrypted_api_key = ${source.decrypted_api_key ? sql`pgp_sym_encrypt(${source.decrypted_api_key}, ${encKey})` : null},
           encrypted_bearer_token = ${source.decrypted_bearer_token ? sql`pgp_sym_encrypt(${source.decrypted_bearer_token}, ${encKey})` : null}
       WHERE id = ${existing.id}
@@ -117,13 +125,15 @@ async function cloneProviderToWorkspace(
   const [newProvider] = await sql<{ id: string }[]>`
     INSERT INTO ai_providers (
       workspace_id, label, provider_type, base_url, encrypted_api_key,
-      encrypted_bearer_token, azure_api_version, is_valid, added_by
+      encrypted_bearer_token, azure_api_version, is_valid, added_by,
+      auth_type, oauth_credentials_from
     ) VALUES (
       ${targetWorkspaceId}, ${source.label}, ${source.provider_type}::ai_provider_type,
       ${source.base_url},
       ${source.decrypted_api_key ? sql`pgp_sym_encrypt(${source.decrypted_api_key}, ${encKey})` : null},
       ${source.decrypted_bearer_token ? sql`pgp_sym_encrypt(${source.decrypted_bearer_token}, ${encKey})` : null},
-      ${source.azure_api_version}, ${source.is_valid}, ${adminId}
+      ${source.azure_api_version}, ${source.is_valid}, ${adminId},
+      ${authType}, ${credsFrom}
     ) RETURNING id
   `;
   return newProvider?.id ?? null;

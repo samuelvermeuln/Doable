@@ -42,6 +42,8 @@ export interface AiProviderRow {
   display_order: number;
   models_cache: unknown | null;  // JSONB
   default_timeout_ms: number | null;
+  /** 'oauth' = browser login (tokens in ai_provider_oauth); default 'api_key'. */
+  auth_type?: "api_key" | "oauth";
   is_valid: boolean;
   added_by: string;
   scope: AiAccountScope;

@@ -5,6 +5,7 @@ import { authMiddleware, type AuthEnv } from "../middleware/auth.js";
 import { providerDiscovery, type ProviderConfig } from "../ai/provider-discovery.js";
 import type { WorkspaceRole } from "@doable/shared";
 import { ENCRYPTION_KEY } from "../lib/secrets.js";
+import { withOAuthProxy } from "../lib/llm-oauth/store.js";
 
 const aiSettings = aiSettingsQueries(sql, ENCRYPTION_KEY);
 const workspaces = workspaceQueries(sql);
@@ -61,13 +62,15 @@ providerBridgeRoutes.post("/:workspaceId/ai-settings/providers/:id/discover-mode
   const err = await requireAdmin(workspaceId, userId);
   if (err) return c.json({ error: err }, 403);
 
-  const providerData = await aiSettings.getProviderWithKeyAnyStatus(providerId);
-  if (!providerData) return c.json({ error: "Provider not found" }, 404);
+  const rawProviderData = await aiSettings.getProviderWithKeyAnyStatus(providerId);
+  if (!rawProviderData) return c.json({ error: "Provider not found" }, 404);
 
-  if (providerData.row.workspace_id !== workspaceId) {
+  if (rawProviderData.row.workspace_id !== workspaceId) {
     return c.json({ error: "Provider not found" }, 404);
   }
 
+  // oauth providers are discovered through the local token-injecting proxy
+  const providerData = withOAuthProxy(rawProviderData);
   const config = buildProviderConfig(providerData.row, providerData.apiKey, providerData.bearerToken);
 
   // Clear cache to force a fresh fetch

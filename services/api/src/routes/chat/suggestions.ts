@@ -10,6 +10,7 @@ import { type ByokProviderConfig } from "../../ai/providers/copilot.js";
 import { getCopilotManager } from "../../ai/providers/copilot-manager.js";
 import type { AuthEnv } from "../../middleware/auth.js";
 import { ENCRYPTION_KEY } from "../../lib/secrets.js";
+import { withOAuthProxy } from "../../lib/llm-oauth/store.js";
 
 const aiSettingsDb = aiSettingsQueries(sql, ENCRYPTION_KEY);
 const platformDefaults = platformAiDefaultsQueries(sql);
@@ -21,8 +22,9 @@ const suggestionsSchema = z.object({
 
 const resolveProvider = async (providerId: string | null | undefined): Promise<ByokProviderConfig | undefined> => {
   if (!providerId) return undefined;
-  const providerData = await aiSettingsDb.getProviderWithKey(providerId);
-  if (!providerData) return undefined;
+  const rawProviderData = await aiSettingsDb.getProviderWithKey(providerId);
+  if (!rawProviderData) return undefined;
+  const providerData = withOAuthProxy(rawProviderData);
   return {
     type: providerData.row.provider_type as "openai" | "azure" | "anthropic",
     baseUrl: providerData.row.base_url,

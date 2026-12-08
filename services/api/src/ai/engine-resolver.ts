@@ -10,6 +10,7 @@ import { aiSettingsQueries, platformAiDefaultsQueries } from "@doable/db";
 import type { ByokProviderConfig } from "./providers/copilot.js";
 import { ENCRYPTION_KEY } from "../lib/secrets.js";
 import { applyPlatformAiDefault } from "../routes/auth/platform-ai-bootstrap.js";
+import { withOAuthProxy } from "../lib/llm-oauth/store.js";
 
 const aiSettingsDb = aiSettingsQueries(sql, ENCRYPTION_KEY);
 const platformDefaults = platformAiDefaultsQueries(sql);
@@ -193,7 +194,8 @@ export async function resolveAiEngine(
 
   if (selectedProviderId && !resolvedProvider) {
     try {
-      const providerData = await aiSettingsDb.getProviderWithKey(selectedProviderId);
+      const rawProviderData = await aiSettingsDb.getProviderWithKey(selectedProviderId);
+      const providerData = rawProviderData ? withOAuthProxy(rawProviderData) : rawProviderData;
       if (providerData) {
         resolvedProvider = {
           type: providerData.row.provider_type as "openai" | "azure" | "anthropic",

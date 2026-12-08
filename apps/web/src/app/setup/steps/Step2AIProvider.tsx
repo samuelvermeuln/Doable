@@ -22,6 +22,13 @@ import {
   type ProviderPreset,
 } from "@doable/shared";
 import { Step2EmbeddingPanel } from "./Step2EmbeddingPanel";
+import {
+  AuthModeToggle,
+  BrowserLoginPanel,
+  type AuthMode,
+  type BrowserLoginState,
+  type OAuthProviderInfo,
+} from "./BrowserLogin";
 
 interface StepProps {
   onNext: () => void;
@@ -125,6 +132,14 @@ export function Step2AIProvider({ onNext, onBack, onSkip }: StepProps) {
   // Default true: a first-time installer overwhelmingly wants their wizard
   // choice to also apply as the per-plan default. Power-users can untick.
   const [setAsPlanDefault, setSetAsPlanDefault] = useState(true);
+
+  // "Login in the browser" (OAuth) — alternative to an API key for providers
+  // the api reports in GET /setup/llm-oauth/providers (e.g. Claude subscription).
+  const [oauthProviders, setOauthProviders] = useState<OAuthProviderInfo[]>([]);
+  const [authMode, setAuthMode] = useState<AuthMode>("api_key");
+  const [oauthSession, setOauthSession] = useState<{ sessionId: string; authUrl: string } | null>(null);
+  const [oauthInput, setOauthInput] = useState("");
+  const [oauthStarting, setOauthStarting] = useState(false);
 
   // Copilot OAuth state — populated when the admin completes the GitHub
   // popup OAuth handshake. Without these, the Copilot tile only records the
@@ -401,6 +416,70 @@ export function Step2AIProvider({ onNext, onBack, onSkip }: StepProps) {
     });
   }, [popularPresets, query, showAll]);
 
+  useEffect(() => {
+    let cancelled = false;
+    apiFetch<{ data: OAuthProviderInfo[] }>("/setup/llm-oauth/providers")
+      .then((res) => {
+        if (!cancelled) setOauthProviders(res.data ?? []);
+      })
+      .catch(() => {
+        /* older api without the endpoint → API key only */
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  function resetBrowserLogin() {
+    setAuthMode("api_key");
+    setOauthSession(null);
+    setOauthInput("");
+  }
+
+  async function startBrowserLogin(provider: OAuthProviderInfo) {
+    setOauthStarting(true);
+    setStatus("idle");
+    setErrorMsg(null);
+    try {
+      const res = await apiFetch<{ data: { sessionId: string; authUrl: string } }>(
+        "/setup/llm-oauth/start",
+        { method: "POST", body: JSON.stringify({ provider: provider.key }) },
+      );
+      setOauthSession({ sessionId: res.data.sessionId, authUrl: res.data.authUrl });
+      setOauthInput("");
+      // May be blocked by the popup blocker after the await; the link is shown too.
+      window.open(res.data.authUrl, "_blank", "noopener,noreferrer");
+    } catch (err) {
+      setStatus("error");
+      setErrorMsg(err instanceof Error ? err.message : "Could not start the login.");
+    } finally {
+      setOauthStarting(false);
+    }
+  }
+
+  function browserLoginFor(preset: ProviderPreset): BrowserLoginState | undefined {
+    const provider = oauthProviders.find((p) => p.presetId === preset.id);
+    if (!provider) return undefined;
+    return {
+      provider,
+      mode: authMode,
+      onModeChange: (m) => {
+        setAuthMode(m);
+        setStatus("idle");
+        setErrorMsg(null);
+      },
+      authUrl: oauthSession?.authUrl ?? null,
+      starting: oauthStarting,
+      onStart: () => void startBrowserLogin(provider),
+      input: oauthInput,
+      onInputChange: (v) => {
+        setOauthInput(v);
+        setStatus("idle");
+        setErrorMsg(null);
+      },
+    };
+  }
+
   function tileKey(t: SelectedTile): string {
     return t.kind === "preset" ? `p:${t.preset.id}` : `s:${t.tile.id}`;
   }
@@ -412,6 +491,7 @@ export function Step2AIProvider({ onNext, onBack, onSkip }: StepProps) {
     if (selected && isSameTile(selected, t)) return;
     setSelected(t);
     setApiKey("");
+    resetBrowserLogin();
     setStatus("idle");
     setErrorMsg(null);
     if (t.kind === "preset") {
@@ -436,10 +516,16 @@ export function Step2AIProvider({ onNext, onBack, onSkip }: StepProps) {
       selected.kind === "preset" && selected.preset.baseUrlEditable;
     // Local providers (Ollama, LM Studio, vLLM, …) use authMethod="none" —
     // they bind to a localhost URL with no API key. Skip the key requirement.
+    const useBrowserLogin =
+      authMode === "browser" &&
+      selected.kind === "preset" &&
+      oauthProviders.some((p) => p.presetId === selected.preset.id);
     const skipsKey =
       isCopilot ||
+      useBrowserLogin ||
       (selected.kind === "preset" && selected.preset.authMethod === "none");
 
+    if (useBrowserLogin && (!oauthSession || !oauthInput.trim())) return;
     if (!skipsKey && !apiKey.trim()) return;
     // BYOK custom URL + editable-preset paths both need a base URL.
     if ((isByokCustom || isEditableUrlPreset) && !customBaseUrl.trim()) return;
@@ -452,8 +538,11 @@ export function Step2AIProvider({ onNext, onBack, onSkip }: StepProps) {
           ? backendProviderFor(selected.preset)
           : backendProviderFor(selected.tile);
 
-      const body: Record<string, string | boolean> = { provider: backend.provider };
-      if (!isCopilot && apiKey.trim()) body.apiKey = apiKey.trim();
+      const body: Record<string, unknown> = { provider: backend.provider };
+      if (!isCopilot && !useBrowserLogin && apiKey.trim()) body.apiKey = apiKey.trim();
+      if (useBrowserLogin && oauthSession) {
+        body.oauth = { sessionId: oauthSession.sessionId, input: oauthInput.trim() };
+      }
       // Editable-URL preset overrides defaultBaseUrl with operator-supplied value.
       if (isEditableUrlPreset && customBaseUrl.trim()) {
         body.baseUrl = customBaseUrl.trim();
@@ -501,6 +590,7 @@ export function Step2AIProvider({ onNext, onBack, onSkip }: StepProps) {
       await apiFetch("/setup/ai-provider", { method: "POST", body: JSON.stringify(body) });
       setStatus("success");
       setApiKey("");
+      setOauthInput("");
       setTimeout(onNext, 800);
     } catch (err) {
       setStatus("error");
@@ -600,6 +690,7 @@ export function Step2AIProvider({ onNext, onBack, onSkip }: StepProps) {
               {isSelected && t.kind === "preset" && (
                 <PresetForm
                   preset={t.preset}
+                  browserLogin={browserLoginFor(t.preset)}
                   apiKey={apiKey}
                   onApiKeyChange={(v) => {
                     setApiKey(v);
@@ -721,6 +812,8 @@ export function Step2AIProvider({ onNext, onBack, onSkip }: StepProps) {
 
 interface PresetFormProps {
   preset: ProviderPreset;
+  /** Set when this preset also supports "Login in the browser". */
+  browserLogin?: BrowserLoginState;
   apiKey: string;
   onApiKeyChange: (v: string) => void;
   baseUrl: string;
@@ -738,6 +831,7 @@ interface PresetFormProps {
 
 function PresetForm({
   preset,
+  browserLogin,
   apiKey,
   onApiKeyChange,
   baseUrl,
@@ -754,7 +848,7 @@ function PresetForm({
 }: PresetFormProps) {
   return (
     <div className="rounded-b-lg border border-t-0 border-brand-500/40 bg-card px-4 pb-4 pt-3 flex flex-col gap-3">
-      {preset.baseUrlEditable ? (
+      {browserLogin?.mode === "browser" ? null : preset.baseUrlEditable ? (
         <>
           <div className="flex items-center justify-between gap-2">
             <label className="text-xs font-medium text-foreground">
@@ -803,7 +897,11 @@ function PresetForm({
         </div>
       )}
 
-      {preset.authMethod === "none" ? (
+      {browserLogin && <AuthModeToggle mode={browserLogin.mode} onModeChange={browserLogin.onModeChange} />}
+
+      {browserLogin?.mode === "browser" ? (
+        <BrowserLoginPanel state={browserLogin} />
+      ) : preset.authMethod === "none" ? (
         <p className="text-xs text-muted-foreground">
           This provider runs locally on your machine — no API key needed.
           Make sure the server is running at the URL above
@@ -881,7 +979,9 @@ function PresetForm({
         disabled={
           // Local providers (authMethod: "none") need no key — only require URL.
           // Editable-URL presets also need the URL field populated.
-          (preset.authMethod !== "none" && !apiKey.trim()) ||
+          (browserLogin?.mode === "browser"
+            ? !browserLogin.authUrl || !browserLogin.input.trim()
+            : preset.authMethod !== "none" && !apiKey.trim()) ||
           (preset.baseUrlEditable && !baseUrl.trim())
         }
         setAsPlanDefault={setAsPlanDefault}

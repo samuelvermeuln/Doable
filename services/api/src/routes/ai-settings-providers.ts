@@ -8,6 +8,7 @@ import { providerDiscovery, type ProviderConfig } from "../ai/provider-discovery
 import type { WorkspaceRole } from "@doable/shared";
 import { PROVIDER_BY_ID } from "@doable/shared/ai/provider-catalog.js";
 import { ENCRYPTION_KEY } from "../lib/secrets.js";
+import { withOAuthProxy } from "../lib/llm-oauth/store.js";
 import { hasWorkspaceReadAccessViaProject } from "./projects/helpers.js";
 
 const aiSettings = aiSettingsQueries(sql, ENCRYPTION_KEY);
@@ -222,13 +223,15 @@ aiSettingsProviderRoutes.post("/:workspaceId/ai-settings/providers/:id/validate"
   const auth = await authorizeProviderMutation(workspaceId, providerId, userId);
   if (!auth.ok) return c.json({ error: auth.error }, auth.status);
 
-  const providerData = await aiSettings.getProviderWithKeyAnyStatus(providerId);
-  if (!providerData) return c.json({ error: "Provider not found" }, 404);
+  const rawProviderData = await aiSettings.getProviderWithKeyAnyStatus(providerId);
+  if (!rawProviderData) return c.json({ error: "Provider not found" }, 404);
 
-  if (providerData.row.workspace_id !== workspaceId) {
+  if (rawProviderData.row.workspace_id !== workspaceId) {
     return c.json({ error: "Provider not found" }, 404);
   }
 
+  // oauth providers are validated through the local token-injecting proxy
+  const providerData = withOAuthProxy(rawProviderData);
   const { row, apiKey, bearerToken } = providerData;
 
   // If this provider is bound to a known preset, look it up so we can:

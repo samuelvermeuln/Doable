@@ -66,11 +66,14 @@ import { embeddingsRoutes as projectEmbeddingsRoutes } from "./routes/projects/e
 import { workspaceAiExtrasRoutes } from "./routes/workspaces/ai-extras.js";
 import { DOABLE_APP_AI_ENABLED } from "./ai/runtime-config.js";
 import { geminiProxyRoutes } from "./routes/gemini-proxy.js";
+import { llmOauthProxyRoutes } from "./routes/llm-oauth-proxy.js";
 
 export function mountRoutes(app: Hono): void {
 // Gemini OpenAI-compat proxy — strips unsupported params from copilot SDK
 // requests. Must be early (no auth) since the CLI sends Gemini's API key directly.
 app.route("/__gemini-proxy", geminiProxyRoutes);
+// LLM OAuth ("login in the browser") token-injecting proxy. HMAC-authenticated per provider.
+app.route("/__llm-oauth", llmOauthProxyRoutes);
 app.route("/health", healthRoutes);
 app.route("/artifacts", artifactsRoutes);
 app.route("/internal", internalRoutes);

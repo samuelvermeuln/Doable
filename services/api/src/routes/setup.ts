@@ -27,6 +27,9 @@ import { recordAdminAction } from "../admin/audit-log.js";
 import { sql } from "../db/index.js";
 import { ENCRYPTION_KEY } from "../lib/secrets.js";
 import { DOABLE_APP_AI_DEFAULT_EMBED_DIMS } from "../ai/runtime-config.js";
+import { OAUTH_PROVIDERS, type OAuthProviderDef } from "../lib/llm-oauth/registry.js";
+import { startLogin, completeLogin, OAuthFlowError, type OAuthTokens } from "../lib/llm-oauth/flow.js";
+import { saveCredentials } from "../lib/llm-oauth/store.js";
 
 export const setupRoutes = new Hono<AuthEnv>({ strict: false });
 
@@ -59,6 +62,15 @@ const aiProviderSchema = z.object({
   // moment the wizard finishes.
   copilotAccountId: z.string().uuid().optional(),
   copilotModel: z.string().min(1).max(120).optional(),
+  // "Login in the browser" alternative to apiKey: the session started by
+  // POST /setup/llm-oauth/start + whatever the admin pasted back (callback URL
+  // or code#state). Mutually exclusive with apiKey.
+  oauth: z
+    .object({
+      sessionId: z.string().min(1).max(200),
+      input: z.string().min(1).max(4000),
+    })
+    .optional(),
 });
 
 // Platform-default embedding provider. Set once during /setup (or later in
@@ -155,6 +167,34 @@ async function validateAiProvider(
   }
 }
 
+// ─── LLM "login in the browser" (OAuth) ────────────────────────────────────
+// GET  /api/setup/llm-oauth/providers → which presets offer browser login
+// POST /api/setup/llm-oauth/start     → { sessionId, authUrl } to open in a new tab
+// The code exchange + persistence happens in POST /api/setup/ai-provider (oauth: {...}).
+setupRoutes.get("/llm-oauth/providers", (c) => {
+  return c.json({
+    data: Object.values(OAUTH_PROVIDERS).map((p) => ({
+      key: p.key,
+      presetId: p.presetId,
+      label: p.label,
+      notice: p.notice,
+      defaultModel: p.defaultModel,
+    })),
+  });
+});
+
+setupRoutes.post("/llm-oauth/start", async (c) => {
+  const body = z.object({ provider: z.string().min(1).max(40) }).safeParse(await c.req.json().catch(() => ({})));
+  if (!body.success) return c.json({ error: "Validation failed" }, 400);
+  try {
+    const { sessionId, authUrl } = startLogin(body.data.provider, c.get("userId"));
+    return c.json({ data: { sessionId, authUrl, expiresInSeconds: 600 } });
+  } catch (err) {
+    if (err instanceof OAuthFlowError) return c.json({ error: err.message }, err.status);
+    throw err;
+  }
+});
+
 // ─── POST /api/setup/ai-provider ──────────────────────────────────────────
 // Saves the wizard's AI-provider choice to platform_config (UI display state)
 // AND — for BYOK providers — creates an `ai_providers` row in the admin's
@@ -168,7 +208,26 @@ setupRoutes.post("/ai-provider", async (c) => {
     return c.json({ error: "Validation failed", details: parsed.error.flatten().fieldErrors }, 400);
   }
 
-  const { provider, apiKey, baseUrl, model, setAsPlanDefault, copilotAccountId, copilotModel } = parsed.data;
+  const { provider, apiKey, baseUrl, model, setAsPlanDefault, copilotAccountId, copilotModel, oauth } = parsed.data;
+
+  if (oauth && apiKey) {
+    return c.json({ error: "Send either apiKey or oauth, not both" }, 400);
+  }
+  if (oauth && provider !== "anthropic") {
+    return c.json({ error: `Browser login is not available for provider "${provider}"` }, 400);
+  }
+
+  // Exchange the pasted code BEFORE persisting anything: a bad/expired code must
+  // not leave a half-configured provider behind.
+  let oauthResult: { def: OAuthProviderDef; tokens: OAuthTokens } | null = null;
+  if (oauth) {
+    try {
+      oauthResult = await completeLogin(oauth.sessionId, oauth.input, c.get("userId"));
+    } catch (err) {
+      if (err instanceof OAuthFlowError) return c.json({ error: err.message }, err.status);
+      throw err;
+    }
+  }
 
   if (apiKey) {
     const check = await validateAiProvider(provider, apiKey, baseUrl);
@@ -193,16 +252,21 @@ setupRoutes.post("/ai-provider", async (c) => {
 
   // Bind to the admin's workspace so the chat handler's engine-resolver finds a usable provider.
   // Skip for "copilot" — that path uses github_copilot_accounts via OAuth.
-  if (apiKey && provider !== "copilot") {
+  if ((apiKey || oauthResult) && provider !== "copilot") {
     try {
       // ai_provider_type enum is openai|azure|anthropic. Map our "custom"
       // (OpenAI-compatible BYOK) to "openai" so the column accepts it.
-      const providerType: "openai" | "azure" | "anthropic" =
-        provider === "anthropic" ? "anthropic" : "openai";
-      const resolvedBaseUrl =
-        baseUrl ||
-        (provider === "anthropic" ? "https://api.anthropic.com" : "https://api.openai.com/v1");
-      const providerLabel = model ? `${provider} ${model}` : provider;
+      const providerType: "openai" | "azure" | "anthropic" = oauthResult
+        ? oauthResult.def.providerType
+        : provider === "anthropic" ? "anthropic" : "openai";
+      const resolvedBaseUrl = oauthResult
+        ? oauthResult.def.upstreamBaseUrl
+        : baseUrl ||
+          (provider === "anthropic" ? "https://api.anthropic.com" : "https://api.openai.com/v1");
+      // Separate label so an api-key row and a browser-login row for the same
+      // provider/model never overwrite each other.
+      const providerLabel = `${model ? `${provider} ${model}` : provider}${oauthResult ? " (browser login)" : ""}`;
+      const authType = oauthResult ? "oauth" : "api_key";
 
       const [adminWorkspace] = await sql<{ id: string }[]>`
         SELECT w.id FROM workspaces w
@@ -220,7 +284,8 @@ setupRoutes.post("/ai-provider", async (c) => {
         if (existing) {
           await sql`
             UPDATE ai_providers
-            SET encrypted_api_key = pgp_sym_encrypt(${apiKey}, ${ENCRYPTION_KEY}),
+            SET encrypted_api_key = ${apiKey ? sql`pgp_sym_encrypt(${apiKey}, ${ENCRYPTION_KEY})` : null},
+                auth_type = ${authType},
                 provider_type = ${providerType}::ai_provider_type,
                 base_url = ${resolvedBaseUrl},
                 is_valid = true,
@@ -232,15 +297,18 @@ setupRoutes.post("/ai-provider", async (c) => {
           const [created] = await sql<{ id: string }[]>`
             INSERT INTO ai_providers (
               workspace_id, label, provider_type, base_url,
-              encrypted_api_key, is_valid, added_by, scope
+              encrypted_api_key, auth_type, is_valid, added_by, scope
             ) VALUES (
               ${adminWorkspace.id}, ${providerLabel}, ${providerType}::ai_provider_type,
-              ${resolvedBaseUrl}, pgp_sym_encrypt(${apiKey}, ${ENCRYPTION_KEY}),
-              true, ${userId}, 'workspace'::ai_account_scope
+              ${resolvedBaseUrl}, ${apiKey ? sql`pgp_sym_encrypt(${apiKey}, ${ENCRYPTION_KEY})` : null},
+              ${authType}, true, ${userId}, 'workspace'::ai_account_scope
             ) RETURNING id
           `;
           if (!created) throw new Error("ai_providers INSERT returned no row");
           providerId = created.id;
+        }
+        if (oauthResult) {
+          await saveCredentials(providerId, oauthResult.def, oauthResult.tokens);
         }
         // Write the user-typed model verbatim. The historic "rewrite to gpt-4o
         // for SDK compatibility" branch corrupted the upstream call for any BYOK
@@ -255,7 +323,7 @@ setupRoutes.post("/ai-provider", async (c) => {
         // `default_model` column made the wizard appear to succeed but the
         // chat handler resolved model=null → "No model available" SDK error.
         // Always write to `default_provider_model` for the BYOK path.
-        const storedModel = model ?? null;
+        const storedModel = model ?? (oauthResult ? oauthResult.def.defaultModel : null);
         // Mirror the wizard pick into the suggestion slot. A BYOK-only install
         // has no copilot account, so the default suggestion_source='copilot'
         // would make inline suggestions fail with "No model available".
@@ -395,7 +463,7 @@ setupRoutes.post("/ai-provider", async (c) => {
 
   recordAdminAction(c, {
     action: "setup_save_ai_provider",
-    details: { provider, model: model ?? null, copilotModel: copilotModel ?? null },
+    details: { provider, model: model ?? null, copilotModel: copilotModel ?? null, ...(oauthResult ? { authMethod: "browser_login" } : {}) },
   }).catch(() => {});
 
   return c.json({ ok: true });
