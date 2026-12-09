@@ -27,7 +27,7 @@ import { ENCRYPTION_KEY } from "../lib/secrets.js";
 import { DOABLE_APP_AI_DEFAULT_EMBED_DIMS } from "../ai/runtime-config.js";
 import { OAUTH_PROVIDERS, type OAuthProviderDef } from "../lib/llm-oauth/registry.js";
 import { startLogin, completeLogin, OAuthFlowError, type OAuthTokens } from "../lib/llm-oauth/flow.js";
-import { saveCredentials, applyLoginDefaults } from "../lib/llm-oauth/store.js";
+import { saveCredentials, applyLoginDefaults, resolveLoginModels } from "../lib/llm-oauth/store.js";
 import { collectTunnelStatus, decideTunnelChoice } from "../lib/cloudflare-tunnel/index.js";
 import {
   CONFIG_PAIRED_SECRET,
@@ -220,6 +220,7 @@ setupRoutes.post("/ai-provider", async (c) => {
 
   const { provider, apiKey, baseUrl, setAsPlanDefault, copilotAccountId, copilotModel, oauth } = parsed.data;
   let model = parsed.data.model;
+  let loginModels: { id: string; name: string }[] = [];
 
   if (oauth && apiKey) {
     return c.json({ error: "Send either apiKey or oauth, not both" }, 400);
@@ -243,8 +244,11 @@ setupRoutes.post("/ai-provider", async (c) => {
       return c.json({ error: "That login belongs to a different provider — start the login again." }, 400);
     }
     // A model picked for the API-key flow (e.g. gpt-4o) may not be callable with this login.
-    const { def } = oauthResult;
-    if (def.isModelSupported && (!model || !def.isModelSupported(model))) model = def.defaultModel;
+    const { def, tokens } = oauthResult;
+    loginModels = await resolveLoginModels(def, tokens.accessToken, tokens.accountId ?? null);
+    if (loginModels.length > 0 && (!model || !loginModels.some((m) => m.id === model))) {
+      model = loginModels[0]!.id;
+    }
   }
 
   if (apiKey) {
@@ -327,7 +331,7 @@ setupRoutes.post("/ai-provider", async (c) => {
         }
         if (oauthResult) {
           await saveCredentials(providerId, oauthResult.def, oauthResult.tokens);
-          await applyLoginDefaults(providerId, oauthResult.def);
+          await applyLoginDefaults(providerId, oauthResult.def, loginModels.length > 0 ? loginModels : undefined);
         }
         // Write the user-typed model verbatim. The historic "rewrite to gpt-4o
         // for SDK compatibility" branch corrupted the upstream call for any BYOK

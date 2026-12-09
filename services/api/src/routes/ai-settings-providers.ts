@@ -8,7 +8,7 @@ import { providerDiscovery, type ProviderConfig } from "../ai/provider-discovery
 import type { WorkspaceRole } from "@doable/shared";
 import { PROVIDER_BY_ID } from "@doable/shared/ai/provider-catalog.js";
 import { ENCRYPTION_KEY } from "../lib/secrets.js";
-import { withOAuthProxy, saveCredentials, applyLoginDefaults } from "../lib/llm-oauth/store.js";
+import { withOAuthProxy, saveCredentials, applyLoginDefaults, resolveLoginModels } from "../lib/llm-oauth/store.js";
 import { OAUTH_PROVIDERS } from "../lib/llm-oauth/registry.js";
 import { startLogin, completeLogin, OAuthFlowError } from "../lib/llm-oauth/flow.js";
 import { hasWorkspaceReadAccessViaProject } from "./projects/helpers.js";
@@ -420,7 +420,11 @@ aiSettingsProviderRoutes.post(
         WHERE id = ${created.id}
       `;
       await saveCredentials(created.id, def, tokens);
-      await applyLoginDefaults(created.id, def);
+      await applyLoginDefaults(
+        created.id,
+        def,
+        await resolveLoginModels(def, tokens.accessToken, tokens.accountId ?? null),
+      );
 
       const { encrypted_api_key, encrypted_bearer_token, ...safe } = created;
       return c.json({ data: { ...safe, auth_type: "oauth", is_valid: true } }, 201);

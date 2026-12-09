@@ -54,17 +54,38 @@ export async function saveCredentials(
 }
 
 /**
+ * Models this login can call: asked from the vendor when it has a listing
+ * endpoint (the catalog goes stale), else the registry's static list.
+ * Empty when the vendor has no login-specific model set.
+ */
+export async function resolveLoginModels(
+  def: OAuthProviderDef,
+  accessToken: string,
+  accountId: string | null,
+): Promise<{ id: string; name: string }[]> {
+  if (def.discoverModels) {
+    const live = await def.discoverModels(accessToken, accountId);
+    if (live && live.length > 0) return live;
+  }
+  return def.models ?? [];
+}
+
+/**
  * Per-vendor settings a freshly created login-backed provider needs: the wire
  * protocol the engine must use and the models this login can actually call
  * (replacing the catalog preset's API-key models).
  */
-export async function applyLoginDefaults(providerId: string, def: OAuthProviderDef): Promise<void> {
+export async function applyLoginDefaults(
+  providerId: string,
+  def: OAuthProviderDef,
+  models: { id: string; name: string }[] = def.models ?? [],
+): Promise<void> {
   if (def.wireApi) {
     await sql`UPDATE ai_providers SET wire_api = ${def.wireApi} WHERE id = ${providerId}`;
   }
-  if (def.models && def.models.length > 0) {
+  if (models.length > 0) {
     await sql`DELETE FROM ai_provider_models WHERE provider_id = ${providerId}`;
-    for (const m of def.models) {
+    for (const m of models) {
       await sql`
         INSERT INTO ai_provider_models (provider_id, model_id, display_name, supports_tools, supports_vision)
         VALUES (${providerId}, ${m.id}, ${m.name}, true, false)

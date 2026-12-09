@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { adaptCodexBody } from "../codex.js";
+import { adaptCodexBody, fetchCodexModels, parseCodexModels } from "../codex.js";
 import { OAUTH_PROVIDERS, getOAuthProviderByPreset } from "../registry.js";
 import { completeLogin, parseCallbackInput, refreshTokens, startLogin } from "../flow.js";
 
@@ -36,8 +36,39 @@ test("registry: the openai preset offers the ChatGPT login", () => {
   assert.equal(getOAuthProviderByPreset("openai")?.key, "codex");
   assert.equal(getOAuthProviderByPreset("anthropic")?.key, "claude");
   assert.equal(codex.wireApi, "responses");
-  assert.equal(codex.isModelSupported?.("gpt-4o"), false);
-  assert.equal(codex.isModelSupported?.("gpt-5-codex"), true);
+  assert.ok(codex.discoverModels, "models are discovered from the account, not hardcoded");
+});
+
+test("parseCodexModels: keeps visible models, ordered by priority", () => {
+  const out = parseCodexModels({
+    models: [
+      { slug: "b", display_name: "B", visibility: "list", priority: 2 },
+      { slug: "hidden", visibility: "hide", priority: 0 },
+      { slug: "a", display_name: "A", visibility: "list", priority: 1 },
+      { slug: "noname", visibility: "list", priority: 3 },
+    ],
+  });
+  assert.deepEqual(out, [
+    { id: "a", name: "A" },
+    { id: "b", name: "B" },
+    { id: "noname", name: "noname" },
+  ]);
+  assert.deepEqual(parseCodexModels({}), []);
+  assert.deepEqual(parseCodexModels(null), []);
+});
+
+test("fetchCodexModels: sends account headers + client_version; null on failure", async () => {
+  await withFetch({ json: { models: [{ slug: "m1", display_name: "M1", visibility: "list", priority: 1 }] } }, async (calls) => {
+    const out = await fetchCodexModels("https://x.test/codex/", "tok", "acct-1");
+    assert.deepEqual(out, [{ id: "m1", name: "M1" }]);
+    assert.match(calls[0]!.url, /^https:\/\/x\.test\/codex\/models\?client_version=\d+\.\d+\.\d+$/);
+    const h = calls[0]!.init.headers as Record<string, string>;
+    assert.equal(h.authorization, "Bearer tok");
+    assert.equal(h["chatgpt-account-id"], "acct-1");
+  });
+  await withFetch({ status: 403, json: {} }, async () => {
+    assert.equal(await fetchCodexModels("https://x.test", "tok", null), null);
+  });
 });
 
 test("startLogin: Codex authorize URL carries PKCE, the fixed loopback redirect and Codex params", () => {

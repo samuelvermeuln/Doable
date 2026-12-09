@@ -16,6 +16,8 @@
  * terms of service — the setup UI surfaces a notice to the operator.
  */
 
+import { fetchCodexModels } from "./codex.js";
+
 export type OAuthProviderKey = "claude" | "codex";
 
 export interface OAuthProviderDef {
@@ -46,11 +48,12 @@ export interface OAuthProviderDef {
   wireApi?: "responses";
   /**
    * Models this login can actually call. When set they replace the catalog
-   * preset's models (a ChatGPT login can't call gpt-4o, for example).
+   * preset's models (a ChatGPT login can't call gpt-4o, for example). With
+   * `discoverModels` this is only the fallback used when discovery fails.
    */
   models?: { id: string; name: string }[];
-  /** True when `model` is callable with this login (used to ignore a stale API-key-era pick). */
-  isModelSupported?: (model: string) => boolean;
+  /** Ask the vendor which models this account can call right now (null = unavailable). */
+  discoverModels?: (accessToken: string, accountId: string | null) => Promise<{ id: string; name: string }[] | null>;
 }
 
 export const OAUTH_PROVIDERS: Record<OAuthProviderKey, OAuthProviderDef> = {
@@ -102,12 +105,11 @@ export const OAUTH_PROVIDERS: Record<OAuthProviderKey, OAuthProviderDef> = {
     },
     tokenEncoding: "form",
     wireApi: "responses",
-    defaultModel: "gpt-5-codex",
-    models: [
-      { id: "gpt-5-codex", name: "GPT-5 Codex" },
-      { id: "gpt-5", name: "GPT-5" },
-    ],
-    isModelSupported: (m) => /^gpt-5/i.test(m),
+    // Fallbacks only: the real list is fetched from the account after login.
+    defaultModel: "gpt-5.5",
+    models: [{ id: "gpt-5.5", name: "GPT-5.5" }],
+    discoverModels: (token, accountId) =>
+      fetchCodexModels("https://chatgpt.com/backend-api/codex", token, accountId),
     notice:
       "Uses your ChatGPT subscription through OpenAI's Codex CLI login (an undocumented endpoint). OpenAI's terms may restrict this outside their own apps, and it can change or stop working without notice — use at your own risk. After you sign in, the browser shows a page that fails to load (localhost:1455): that's expected — copy the full address from the address bar and paste it below. API key remains the supported option.",
   },

@@ -117,12 +117,14 @@ llmOauthProxyRoutes.all("/:providerId/*", async (c) => {
   }
   const { def } = first;
 
-  // The ChatGPT backend has no /models listing. Answer locally so provider
-  // validation / model discovery work and show the models this login can call.
+  // The ChatGPT backend lists models in its own format (`{models:[{slug,…}]}`).
+  // Translate to the OpenAI shape so provider validation / model discovery show
+  // what this account can really call; fall back to the registry list.
   if (def.key === "codex" && c.req.method === "GET" && /\/models\/?$/.test(new URL(c.req.url).pathname)) {
+    const models = (await def.discoverModels?.(first.accessToken, first.accountId)) ?? def.models ?? [];
     return c.json({
       object: "list",
-      data: (def.models ?? []).map((m) => ({ id: m.id, object: "model", owned_by: "openai" })),
+      data: models.map((m) => ({ id: m.id, object: "model", owned_by: "openai" })),
     });
   }
 
