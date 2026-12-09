@@ -60,9 +60,9 @@ function declarationSteps(): TunnelStep[] {
     {
       id: "declare-host-agent",
       title: "Tunnel is installed on the host (recommended: read-only agent)",
-      detail: `Install deployment/cloudflare-tunnel-agent on the host, then tell the API where it listens. See ${DOCS}.`,
+      detail: `Run on the server itself (SSH, not inside a container; nothing to clone), then tell the API where it listens. See ${DOCS}.`,
       command:
-        "CLOUDFLARE_TUNNEL_MODE=external-host\nCLOUDFLARE_TUNNEL_AGENT_URL=http://host.docker.internal:9477\nCLOUDFLARE_TUNNEL_AGENT_TOKEN=<same token as the agent>",
+        "# 1) on the server (prints the token once):\ncurl -fsSL https://raw.githubusercontent.com/samuelvermeuln/Doable/main/deployment/cloudflare-tunnel-agent/install.sh | sudo bash\n\n# 2) in the Doable environment:\nCLOUDFLARE_TUNNEL_MODE=external-host\nCLOUDFLARE_TUNNEL_AGENT_URL=http://host.docker.internal:9477\nCLOUDFLARE_TUNNEL_AGENT_TOKEN=<same token as the agent>",
     },
     {
       id: "declare-host-metrics",

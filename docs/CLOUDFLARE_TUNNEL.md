@@ -115,8 +115,12 @@ given a way to. Two read-only ways to verify it:
 
 ### C1. Host agent (recommended — full verification)
 
+Run on the **VPS itself** (SSH), not inside a container. No clone needed:
+
 ```bash
-sudo deployment/cloudflare-tunnel-agent/install.sh        # prints the token ONCE
+curl -fsSL https://raw.githubusercontent.com/samuelvermeuln/Doable/main/deployment/cloudflare-tunnel-agent/install.sh | sudo bash   # prints the token ONCE
+# (from a checkout: sudo deployment/cloudflare-tunnel-agent/install.sh)
+# token lost? sudo cat /etc/doable-tunnel-agent/token
 sudo ufw allow from 172.16.0.0/12 to any port 9477 proto tcp   # docker subnets only
 ```
 

@@ -6,6 +6,16 @@ answers `GET /v1/status` so the setup wizard can show the real state.
 
 Full guide: [`docs/CLOUDFLARE_TUNNEL.md`](../../docs/CLOUDFLARE_TUNNEL.md) (§4).
 
+**Run it on the VPS itself (SSH into the server) — not inside a container, and no clone is needed:**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/samuelvermeuln/Doable/main/deployment/cloudflare-tunnel-agent/install.sh | sudo bash
+# pin a version:  ... | sudo DOABLE_AGENT_REF=<tag-or-commit> bash
+# lost the token:  sudo cat /etc/doable-tunnel-agent/token
+```
+
+From a checkout instead:
+
 ```bash
 sudo ./install.sh                       # idempotent; prints the token ONCE
 sudo ./install.sh --listen 172.17.0.1:9477

@@ -17,7 +17,23 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Works two ways: from a checkout of the repo, or piped straight from GitHub
+#   curl -fsSL https://raw.githubusercontent.com/samuelvermeuln/Doable/main/deployment/cloudflare-tunnel-agent/install.sh | sudo bash
+# In the piped case the three agent files are downloaded (HTTPS) from the same
+# repo; pin a tag/commit with DOABLE_AGENT_REF=<ref> or point at a fork/mirror
+# with DOABLE_AGENT_BASE_URL=<url of the directory>.
+SRC=""
+if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "$(dirname "${BASH_SOURCE[0]}")/doable-tunnel-agent.py" ]; then
+  SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+else
+  command -v curl >/dev/null || { echo "curl is required to download the agent files" >&2; exit 1; }
+  BASE="${DOABLE_AGENT_BASE_URL:-https://raw.githubusercontent.com/samuelvermeuln/Doable/${DOABLE_AGENT_REF:-main}/deployment/cloudflare-tunnel-agent}"
+  SRC="$(mktemp -d)"
+  trap 'rm -rf "$SRC"' EXIT
+  for f in doable-tunnel-agent.py doable-tunnel-agent.service README.md; do
+    curl -fsSL --proto '=https' --tlsv1.2 "$BASE/$f" -o "$SRC/$f" || { echo "failed to download $BASE/$f" >&2; exit 1; }
+  done
+fi
 LIB=/usr/local/lib/doable-tunnel-agent
 CONF=/etc/doable-tunnel-agent
 
