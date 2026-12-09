@@ -31,6 +31,21 @@ CLOUDFLARE_TUNNEL_AGENT_URL=http://host.docker.internal:9477
 CLOUDFLARE_TUNNEL_AGENT_TOKEN=<token>
 ```
 
+## One command: agent + cloudflared + login + tunnel + pairing
+
+From the Doable setup wizard (**Generate command**) you get:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/samuelvermeuln/Doable/main/deployment/cloudflare-tunnel-agent/install.sh   | sudo bash -s -- --pair <code> --api https://doable.example.com --hostname doable.example.com
+```
+
+* Installs cloudflared if missing, prints the **`cloudflared tunnel login` URL** (open it in any browser and authorise; the
+  script continues by itself), creates the tunnel, writes `config.yml`, routes DNS and enables the service.
+* Does only what is missing. **Never** deletes or recreates a tunnel, **never** overwrites DNS, **never** edits an existing
+  `config.yml`. `--skip-tunnel` keeps your own cloudflared setup untouched.
+* `--pair` hands the agent token to Doable (encrypted in its database): no environment variables, no redeploy.
+* Tests: `bash test_setup_tunnel.sh` (stubbed cloudflared/systemctl; no network or root needed).
+
 ## Zero configuration, automatic diagnosis
 
 * **No unit name needed.** The agent discovers cloudflared on its own: default `cloudflared` unit → any unit whose

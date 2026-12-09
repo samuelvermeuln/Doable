@@ -4,7 +4,7 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { describeTunnel, managedLabel, type TunnelStatusDto, type CheckState, type TunnelState } from "../cloudflare-view";
+import { canOfferPairing, describeTunnel, managedLabel, secondsLeft, type TunnelStatusDto, type CheckState, type TunnelState } from "../cloudflare-view";
 
 function dto(over: Partial<TunnelStatusDto> = {}, checks: Partial<Record<"binary" | "config" | "service" | "connection", CheckState>> = {}): TunnelStatusDto {
   const c = (k: "binary" | "config" | "service" | "connection"): { state: CheckState } => ({ state: checks[k] ?? "unverified" });
@@ -138,4 +138,19 @@ test("managedLabel covers every managedBy value", () => {
   for (const m of ["host-systemd", "container", "host-agent", "host-metrics", "unknown"] as const) {
     assert.ok(managedLabel({ mode: null, managedBy: m, inContainer: false }).length > 0);
   }
+});
+
+test("pairing is offered only when the API is in a container and the tunnel is not verified", () => {
+  assert.equal(canOfferPairing({ inContainer: true, connected: false, mode: null }), true);
+  assert.equal(canOfferPairing({ inContainer: true, connected: false, mode: "external-host" }), true);
+  assert.equal(canOfferPairing({ inContainer: true, connected: true, mode: "external-host" }), false);
+  assert.equal(canOfferPairing({ inContainer: true, connected: false, mode: "docker" }), false);
+  assert.equal(canOfferPairing({ inContainer: false, connected: false, mode: "bare-metal" }), false);
+});
+
+test("pairing countdown never goes negative or NaN", () => {
+  const now = Date.parse("2026-12-09T10:00:00Z");
+  assert.equal(secondsLeft("2026-12-09T10:10:00Z", now), 600);
+  assert.equal(secondsLeft("2026-12-09T09:59:00Z", now), 0);
+  assert.equal(secondsLeft("garbage", now), 0);
 });

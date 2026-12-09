@@ -54,7 +54,32 @@ export interface CloudflareStatusResponse {
   status: TunnelStatusDto;
   skipped: boolean;
   acknowledged: boolean;
+  /** A host agent was paired from this wizard (its token lives encrypted on the server). */
+  paired?: boolean;
+  pairedAt?: string | null;
   loginUrl: string;
+}
+
+/**
+ * The one-command host setup (install agent + cloudflared + login + tunnel) only makes
+ * sense when the API runs in a container — it can then not see the host itself —
+ * and the tunnel is not already verified. A container sidecar (`docker` mode)
+ * has no host to set up.
+ */
+export function canOfferPairing(status: Pick<TunnelStatusDto, "inContainer" | "connected" | "mode">): boolean {
+  return status.inContainer && !status.connected && status.mode !== "docker";
+}
+
+export interface PairCodeResponse {
+  command: string;
+  expiresAt: string;
+  ttlSeconds: number;
+}
+
+/** Seconds left on a pairing code (never negative). */
+export function secondsLeft(expiresAt: string, now: number = Date.now()): number {
+  const t = Date.parse(expiresAt);
+  return Number.isFinite(t) ? Math.max(0, Math.ceil((t - now) / 1000)) : 0;
 }
 
 export type Tone = "success" | "warning" | "danger" | "neutral";

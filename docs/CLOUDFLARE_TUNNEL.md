@@ -113,7 +113,43 @@ ingress:
 The API container cannot see the host's binary, config or systemd — and must not be
 given a way to. Two read-only ways to verify it:
 
-### C1. Host agent (recommended — full verification)
+### C0. One command does everything (recommended)
+
+In the setup wizard (**/setup → Cloudflare Tunnel**), when the API runs in a container and the tunnel is
+not verified, press **Generate command**. It shows a single-use (10 min) command like:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/samuelvermeuln/Doable/main/deployment/cloudflare-tunnel-agent/install.sh   | sudo bash -s -- --pair <code> --api https://doable.example.com --hostname doable.example.com
+```
+
+Run it on the **server itself** (SSH; not inside a container). It does only what is still missing, in this order:
+
+| Step | Skipped when |
+|---|---|
+| install the read-only host agent, make `config.yml` readable for it, restart it | never (idempotent) |
+| **pair**: hand the agent token to Doable (stored encrypted; no Dokploy env vars, no redeploy) | `--pair` not given |
+| install **cloudflared** (Cloudflare's apt repo, or the release binary) | already installed |
+| **`cloudflared tunnel login`** — prints a URL; open it in any browser, pick the zone, authorise; the script continues by itself | `cert.pem` already exists |
+| create the tunnel `doable` (reuses one with that name) and copy its credentials to `/etc/cloudflared` (0600) | a valid `config.yml` already exists |
+| write `/etc/cloudflared/config.yml` (hostname → `https://127.0.0.1:443`, catch-all 404) | `config.yml` exists — **never edited** |
+| `cloudflared tunnel route dns` | `config.yml` already existed. An existing DNS record is **never overwritten**; the script prints the CNAME to set by hand |
+| install/enable the `cloudflared` service and wait for a live connection | a unit already runs cloudflared (any name) |
+| self-check: prints what the panel will see | never |
+
+Safety properties (covered by `deployment/cloudflare-tunnel-agent/test_setup_tunnel.sh`): a tunnel is never
+deleted or recreated (if one exists remotely without local credentials, it stops and says so); DNS is never
+overwritten; an existing or invalid `config.yml` is never touched; hostnames/origins are validated before use;
+the credentials JSON is copied, never read or printed. Options: `--skip-tunnel` (agent only),
+`--origin <url>` (default `https://127.0.0.1:443`), `--tunnel-name`, `--hostname`.
+
+How pairing stays safe: only a platform admin can create the code; only its SHA-256 is stored; it expires in
+10 minutes and is burned on first use; failures are throttled (5 / 10 min); the endpoint
+(`POST /api/setup/cloudflare/pair`) accepts nothing but `{code, token}` and never returns the token; the agent
+address stays the fixed `http://host.docker.internal:9477` (no user-supplied URL, so the SSRF guard still
+applies); explicit `CLOUDFLARE_TUNNEL_*` env vars always win over a pairing. `DELETE /api/setup/cloudflare/pair`
+forgets it.
+
+### C1. Host agent (manual variant — full verification)
 
 Run on the **VPS itself** (SSH), not inside a container. No clone needed:
 
@@ -312,4 +348,5 @@ TRAEFIK_BIN=/usr/local/bin/traefik pnpm exec tsx --test services/api/src/lib/clo
 pnpm exec tsx --test apps/web/src/app/setup/steps/__tests__/cloudflare-view.test.ts
 # Host agent
 python3 deployment/cloudflare-tunnel-agent/test_agent.py
+bash deployment/cloudflare-tunnel-agent/test_setup_tunnel.sh   # one-command setup (stubbed cloudflared, no root/network)
 ```

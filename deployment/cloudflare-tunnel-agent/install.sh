@@ -8,7 +8,18 @@
 # unit name needed), this script (re)starts it so new code/config always apply,
 # makes config.yml readable for the agent if it is not, and finishes with a
 # self-check that prints exactly what the Doable panel will see.
+#   --pair <code> --api <https-url>
+#                      hand the agent token to Doable automatically (code comes
+#                      from the setup wizard, single use, 10 min). Then nothing
+#                      has to be copied into the Dokploy environment.
+#   --hostname <domain>  public domain of Doable; used if the tunnel still has to be created
+#   --skip-tunnel        only install the agent (cloudflared already set up your way)
 #   --service <unit>   only if you want to pin the unit name (rarely needed)
+#
+# It ALSO sets up Cloudflare Tunnel when something is missing (setup-tunnel.sh):
+# installs cloudflared, prints the login URL to open in any browser, waits for
+# you to authorise, creates the tunnel + config + DNS route + service. Anything
+# that already exists is reused and never overwritten.
 #   DOABLE_AGENT_NO_CHMOD=1   never touch /etc/cloudflared permissions
 set -euo pipefail
 
@@ -18,9 +29,19 @@ command -v systemctl >/dev/null || { echo "systemd is required" >&2; exit 1; }
 
 LISTEN="172.17.0.1:9477"
 SERVICE=""
+PAIR_CODE=""
+API_URL=""
+TUNNEL_ARGS=()
+SKIP_TUNNEL=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --listen) LISTEN="${2:?--listen needs host:port}"; shift 2 ;;
+    --pair) PAIR_CODE="${2:?--pair needs the code shown in the Doable setup wizard}"; shift 2 ;;
+    --api) API_URL="${2:?--api needs the public https URL of Doable}"; shift 2 ;;
+    --hostname) TUNNEL_ARGS+=(--hostname "${2:?--hostname needs a domain}"); shift 2 ;;
+    --origin) TUNNEL_ARGS+=(--origin "${2:?--origin needs a URL}"); shift 2 ;;
+    --tunnel-name) TUNNEL_ARGS+=(--tunnel-name "${2:?--tunnel-name needs a name}"); shift 2 ;;
+    --skip-tunnel) SKIP_TUNNEL=1; shift ;;
     --service) SERVICE="${2:?--service needs the systemd unit name of cloudflared}"; shift 2 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -39,9 +60,17 @@ else
   BASE="${DOABLE_AGENT_BASE_URL:-https://raw.githubusercontent.com/samuelvermeuln/Doable/${DOABLE_AGENT_REF:-main}/deployment/cloudflare-tunnel-agent}"
   SRC="$(mktemp -d)"
   trap 'rm -rf "$SRC"' EXIT
-  for f in doable-tunnel-agent.py doable-tunnel-agent.service README.md; do
+  for f in doable-tunnel-agent.py doable-tunnel-agent.service README.md setup-tunnel.sh; do
     curl -fsSL --proto '=https' --tlsv1.2 "$BASE/$f" -o "$SRC/$f" || { echo "failed to download $BASE/$f" >&2; exit 1; }
   done
+fi
+if [ -n "$PAIR_CODE" ]; then
+  [ -n "$API_URL" ] || { echo "--pair needs --api <https://your-doable-domain>" >&2; exit 2; }
+  case "$API_URL" in
+    https://*|http://localhost*|http://127.0.0.1*) ;;
+    *) echo "--api must be https:// (the agent token travels in that request)" >&2; exit 2 ;;
+  esac
+  case "$PAIR_CODE" in *[!0-9a-fA-F-]*) echo "invalid pairing code" >&2; exit 2 ;; esac
 fi
 LIB=/usr/local/lib/doable-tunnel-agent
 CONF=/etc/doable-tunnel-agent
@@ -49,6 +78,7 @@ CONF=/etc/doable-tunnel-agent
 install -d -m 0755 "$LIB"
 install -m 0644 "$SRC/doable-tunnel-agent.py" "$LIB/doable-tunnel-agent.py"
 install -m 0644 "$SRC/README.md" "$LIB/README.md"
+install -m 0755 "$SRC/setup-tunnel.sh" "$LIB/setup-tunnel.sh"
 install -m 0644 "$SRC/doable-tunnel-agent.service" /etc/systemd/system/doable-tunnel-agent.service
 
 install -d -m 0750 "$CONF"
@@ -86,7 +116,36 @@ systemctl --no-pager --lines=5 status doable-tunnel-agent.service || true
 
 echo
 echo "Agent listening on $LISTEN (GET /v1/status)."
-if [ "$NEW_TOKEN" -eq 1 ]; then
+PAIRED=0
+if [ -n "$PAIR_CODE" ]; then
+  echo "Pairing with Doable at $API_URL ..."
+  if python3 - "$API_URL" "$PAIR_CODE" "$CONF/token" <<'PAIRPY'
+import json, sys, urllib.request, urllib.error
+api, code, token_file = sys.argv[1:4]
+token = open(token_file).read().strip()
+req = urllib.request.Request(api.rstrip("/") + "/api/setup/cloudflare/pair",
+                             data=json.dumps({"code": code, "token": token}).encode(),
+                             headers={"content-type": "application/json"}, method="POST")
+try:
+    urllib.request.urlopen(req, timeout=15)
+    print("  paired: Doable stored the agent token (encrypted). No environment variables to set.")
+except urllib.error.HTTPError as e:
+    msg = ""
+    try:
+        msg = json.load(e).get("error", "")
+    except Exception:
+        pass
+    print("  pairing refused (HTTP %d): %s" % (e.code, msg or "unknown error"))
+    sys.exit(1)
+except Exception as e:
+    print("  could not reach %s: %s" % (api, e))
+    sys.exit(1)
+PAIRPY
+  then PAIRED=1; else echo "  Pairing failed. Generate a new code in the wizard, or set the token manually (below)."; fi
+fi
+if [ "$PAIRED" -eq 1 ]; then
+  : # token already delivered; never print it
+elif [ "$NEW_TOKEN" -eq 1 ]; then
   echo "Token (set as CLOUDFLARE_TUNNEL_AGENT_TOKEN in Doable; shown once):"
   cat "$CONF/token"
 else
@@ -94,6 +153,17 @@ else
 fi
 echo "Firewall: allow ONLY the docker subnets to reach it, e.g."
 echo "  sudo ufw allow from 172.16.0.0/12 to any port ${LISTEN##*:} proto tcp"
+
+# ── Cloudflare Tunnel: install / login / create / route / service — only what is missing ──
+if [ "$SKIP_TUNNEL" -eq 0 ]; then
+  echo
+  echo "== Cloudflare Tunnel =="
+  # stdin is the script itself when piped from curl: keep every child away from it.
+  if ! "$LIB/setup-tunnel.sh" ${TUNNEL_ARGS[@]+"${TUNNEL_ARGS[@]}"} < /dev/null; then
+    echo "Tunnel setup did not finish (see above). Nothing was deleted or overwritten."
+    echo "Re-run this command after fixing it, or use --skip-tunnel to manage cloudflared yourself."
+  fi
+fi
 
 # ── Self-check: ask the agent what the Doable panel will see ──
 echo
@@ -133,4 +203,8 @@ elif sv.get("via") == "process":
     print("    sudo cloudflared service install")
 PY
 echo
-echo "Next: put the token above in the Doable environment, redeploy, and press re-check on /setup."
+if [ "$PAIRED" -eq 1 ]; then
+  echo "Next: press re-check on the Doable /setup page. Nothing else to configure."
+else
+  echo "Next: put the token above in the Doable environment, redeploy, and press re-check on /setup."
+fi

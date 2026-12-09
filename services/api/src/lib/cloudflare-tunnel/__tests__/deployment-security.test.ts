@@ -160,3 +160,13 @@ test("api status route returns only the sanitised status (token and credentials 
   const uses = [...lib.matchAll(/agentToken/g)].length;
   assert.ok(uses > 0 && !/console\.|logger\./.test(lib));
 });
+
+test("installer: tunnel setup is opt-out, runs from the shipped script, and never forces DNS/config", () => {
+  assert.match(installer, /--skip-tunnel/);
+  assert.match(installer, /setup-tunnel\.sh/);
+  const setup = read("deployment/cloudflare-tunnel-agent/setup-tunnel.sh");
+  assert.ok(!/overwrite/i.test(setup.replace(/never overwrit\w+|never overwrites DNS|\(this script never overwrites DNS\)/gi, "")), "no DNS overwrite flag");
+  assert.ok(!/tunnel (delete|cleanup)|rm -rf/.test(setup), "no destructive tunnel operations");
+  assert.match(setup, /set -o noclobber/, "config.yml is created without clobbering");
+  assert.match(setup, /valid_host/);
+});

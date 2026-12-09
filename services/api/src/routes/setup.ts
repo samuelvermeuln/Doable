@@ -29,6 +29,17 @@ import { OAUTH_PROVIDERS, type OAuthProviderDef } from "../lib/llm-oauth/registr
 import { startLogin, completeLogin, OAuthFlowError, type OAuthTokens } from "../lib/llm-oauth/flow.js";
 import { saveCredentials } from "../lib/llm-oauth/store.js";
 import { collectTunnelStatus, decideTunnelChoice } from "../lib/cloudflare-tunnel/index.js";
+import {
+  CONFIG_PAIRED_SECRET,
+  CONFIG_PAIRED_AT,
+  CONFIG_PAIR_CODE,
+  PAIR_TTL_MS,
+  applyPairedAgent,
+  buildPairCommand,
+  makeStoredPairCode,
+  newPairCode,
+  pickPublicOrigin,
+} from "../lib/cloudflare-tunnel/pairing.js";
 
 export const setupRoutes = new Hono<AuthEnv>({ strict: false });
 
@@ -869,8 +880,16 @@ setupRoutes.post("/signup-policy", async (c) => {
 // container (docker), or ask a read-only agent on the host (external-host).
 // The legacy flat fields (binaryInstalled, serviceActive, …) are kept for
 // older clients; new clients read `status`.
+/** process.env + the agent paired from the wizard (explicit env always wins). */
+async function tunnelEnv(): Promise<NodeJS.ProcessEnv> {
+  return applyPairedAgent(process.env, await getEncryptedConfig(CONFIG_PAIRED_SECRET).catch(() => null));
+}
+
 setupRoutes.get("/cloudflare/status", async (c) => {
-  const status = await collectTunnelStatus({ requestHeaders: c.req.raw.headers });
+  const env = await tunnelEnv();
+  const status = await collectTunnelStatus({ env, requestHeaders: c.req.raw.headers });
+  const pairedAt = await getConfig(CONFIG_PAIRED_AT);
+  const paired = typeof pairedAt === "string" && !!(await getEncryptedConfig(CONFIG_PAIRED_SECRET).catch(() => null));
 
   const skipChoice = await getConfig("setup.cloudflare_skip");
   const skipped = skipChoice === true || skipChoice === "true";
@@ -882,6 +901,8 @@ setupRoutes.get("/cloudflare/status", async (c) => {
     status,
     skipped,
     acknowledged,
+    paired,
+    pairedAt: paired ? pairedAt : null,
     loginUrl: "https://dash.cloudflare.com/?to=/:account/networks/tunnels",
     // ── legacy fields ──
     binaryInstalled: ok(status.checks.binary),
@@ -897,6 +918,40 @@ setupRoutes.get("/cloudflare/status", async (c) => {
       ? "start_cloudflared_service"
       : "login_to_cloudflare",
   });
+});
+
+// ─── POST /api/setup/cloudflare/pair-code ─────────────────────────────────
+// Creates a single-use, 10-minute code and the ready-to-paste host command.
+// The host installer later calls the PUBLIC /setup/cloudflare/pair with it
+// (routes/cloudflare-pair.ts) and hands over the agent token, so nothing has to
+// be copied into the Dokploy environment. Only a hash of the code is stored.
+setupRoutes.post("/cloudflare/pair-code", async (c) => {
+  const origin = pickPublicOrigin(process.env, c.req.raw.headers, c.req.url);
+  if (!origin) {
+    return c.json(
+      { error: "Cannot determine this server's public https URL. Set NEXT_PUBLIC_APP_URL to https://your-domain." },
+      409,
+    );
+  }
+  const code = newPairCode();
+  const stored = makeStoredPairCode(code);
+  await setConfig(CONFIG_PAIR_CODE, stored, { updatedBy: c.get("userId") });
+  recordAdminAction(c, { action: "setup_cloudflare_pair_code_created", details: {} }).catch(() => {});
+  return c.json({
+    command: buildPairCommand(code, origin),
+    expiresAt: new Date(stored.expiresAt).toISOString(),
+    ttlSeconds: PAIR_TTL_MS / 1000,
+  });
+});
+
+// ─── DELETE /api/setup/cloudflare/pair ────────────────────────────────────
+// Forget the paired agent (e.g. after rotating its token or removing the agent).
+setupRoutes.delete("/cloudflare/pair", async (c) => {
+  await setConfig(CONFIG_PAIRED_SECRET, null, { updatedBy: c.get("userId") });
+  await setConfig(CONFIG_PAIRED_AT, null, { updatedBy: c.get("userId") });
+  await setConfig(CONFIG_PAIR_CODE, null, { updatedBy: c.get("userId") });
+  recordAdminAction(c, { action: "setup_cloudflare_unpaired", details: {} }).catch(() => {});
+  return c.json({ ok: true });
 });
 
 // ─── POST /api/setup/cloudflare ───────────────────────────────────────────
@@ -926,7 +981,7 @@ setupRoutes.post("/cloudflare", async (c) => {
   let acknowledged = false;
   let verifiedState: string | null = null;
   if (action === "use_tunnel") {
-    const status = await collectTunnelStatus({ requestHeaders: c.req.raw.headers });
+    const status = await collectTunnelStatus({ env: await tunnelEnv(), requestHeaders: c.req.raw.headers });
     verifiedState = status.state;
     const decision = decideTunnelChoice(status, acknowledgeUnverified === true);
     if (!decision.ok) {

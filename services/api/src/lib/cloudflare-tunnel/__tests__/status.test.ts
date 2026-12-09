@@ -562,3 +562,17 @@ test("host agent: old agent without the new fields still works", async () => {
   const s = await collectTunnelStatus({ env: HOST_AGENT_ENV, probes: probes({ container: true, fetchImpl: f }) });
   assert.equal(s.state, "connected");
 });
+
+// ─── paired agent (wizard pairing → no env vars) ───────────────────────────
+
+import { applyPairedAgent, PAIRED_AGENT_URL } from "../pairing.js";
+
+test("paired agent: container API verifies the host tunnel without any CLOUDFLARE_TUNNEL_* env", async () => {
+  const f = fakeFetch({ [`${PAIRED_AGENT_URL}/v1/status`]: { status: 200, body: agentBody() } });
+  const env = applyPairedAgent({ ...APP_ENV }, TOKEN);
+  const s = await collectTunnelStatus({ env, probes: probes({ container: true, fetchImpl: f }) });
+  assert.equal(s.state, "connected");
+  assert.equal(s.managedBy, "host-agent");
+  assert.equal(f.requests[0]?.headers.authorization, `Bearer ${TOKEN}`);
+  assert.ok(!JSON.stringify(s).includes(TOKEN));
+});

@@ -15,9 +15,12 @@ import {
 import { Button } from "@/components/ui/button";
 import { apiFetch } from "@/lib/api";
 import {
+  canOfferPairing,
   describeTunnel,
+  secondsLeft,
   type CheckRow,
   type CloudflareStatusResponse,
+  type PairCodeResponse,
   type Tone,
 } from "./cloudflare-view";
 
@@ -42,6 +45,101 @@ function RowIcon({ state }: { state: CheckRow["state"] }) {
     return <CircleHelp className="h-3.5 w-3.5 text-muted-foreground shrink-0" />;
   }
   return <XCircle className="h-3.5 w-3.5 text-red-400 shrink-0" />;
+}
+
+/**
+ * One command on the server does everything that is still missing (agent,
+ * cloudflared, login, tunnel, DNS, service) and hands the agent token to Doable,
+ * so no environment variables have to be edited. The page keeps re-checking
+ * while the code is valid.
+ */
+function PairingCard({ paired, onRefresh }: { paired: boolean; onRefresh: () => Promise<void> }) {
+  const [pair, setPair] = useState<PairCodeResponse | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [left, setLeft] = useState(0);
+  const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    if (!pair) return;
+    const t = setInterval(() => {
+      const s = secondsLeft(pair.expiresAt);
+      setLeft(s);
+      if (s <= 0) {
+        setPair(null);
+        return;
+      }
+      void onRefresh();
+    }, 3000);
+    return () => clearInterval(t);
+  }, [pair, onRefresh]);
+
+  async function generate() {
+    setBusy(true);
+    setError(null);
+    setCopied(false);
+    try {
+      const res = await apiFetch<PairCodeResponse>("/setup/cloudflare/pair-code", { method: "POST" });
+      setPair(res);
+      setLeft(secondsLeft(res.expiresAt));
+    } catch {
+      setError("Could not create a pairing code. Make sure NEXT_PUBLIC_APP_URL is your public https address.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function copy() {
+    if (!pair) return;
+    try {
+      await navigator.clipboard.writeText(pair.command);
+      setCopied(true);
+    } catch {
+      /* the command is selectable text; copying by hand still works */
+    }
+  }
+
+  return (
+    <div className="rounded-lg border border-brand-500/30 bg-brand-500/5 p-4 flex flex-col gap-3" data-testid="pairing-card">
+      <p className="text-sm font-medium text-foreground">Set up this server automatically</p>
+      <p className="text-xs text-muted-foreground">
+        Run <span className="font-medium text-foreground">one command on the server itself</span> (SSH — not inside a
+        container). It installs only what is missing: cloudflared, the Cloudflare login (it prints a URL to open in any
+        browser and continues by itself once you authorise), the tunnel, DNS and the service. Existing tunnels, configs
+        and DNS records are reused and never overwritten. Nothing needs to be added to the environment variables.
+      </p>
+      {paired && !pair && (
+        <p className="text-xs text-green-500" data-testid="paired-note">
+          A server is already paired. Generate a new command only to re-run the setup.
+        </p>
+      )}
+      {pair ? (
+        <>
+          <code
+            className="block rounded bg-background px-2 py-1.5 font-mono text-xs text-foreground whitespace-pre-wrap break-all"
+            data-testid="pair-command"
+          >
+            {pair.command}
+          </code>
+          <div className="flex items-center gap-3 text-xs text-muted-foreground">
+            <Button size="sm" variant="ghost" onClick={copy}>
+              {copied ? "Copied" : "Copy command"}
+            </Button>
+            <span>
+              Single use · expires in {Math.floor(left / 60)}:{String(left % 60).padStart(2, "0")} · this page updates
+              by itself
+            </span>
+          </div>
+        </>
+      ) : (
+        <Button size="sm" onClick={generate} disabled={busy} className="self-start bg-brand-600 text-white hover:bg-brand-500">
+          {busy && <Loader2 className="h-3 w-3 animate-spin mr-1" />}
+          Generate command
+        </Button>
+      )}
+      {error && <p className="text-xs text-red-400">{error}</p>}
+    </div>
+  );
 }
 
 export function StepCloudflare({ onNext, onBack }: StepProps) {
@@ -179,6 +277,8 @@ export function StepCloudflare({ onNext, onBack }: StepProps) {
           </ul>
         )}
       </div>
+
+      {canOfferPairing(status) && <PairingCard paired={data.paired === true} onRefresh={refresh} />}
 
       {/* What is left to do — derived from verified state, never repeats finished work */}
       {view.showSteps && (
