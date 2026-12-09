@@ -27,7 +27,7 @@ import { ENCRYPTION_KEY } from "../lib/secrets.js";
 import { DOABLE_APP_AI_DEFAULT_EMBED_DIMS } from "../ai/runtime-config.js";
 import { OAUTH_PROVIDERS, type OAuthProviderDef } from "../lib/llm-oauth/registry.js";
 import { startLogin, completeLogin, OAuthFlowError, type OAuthTokens } from "../lib/llm-oauth/flow.js";
-import { saveCredentials } from "../lib/llm-oauth/store.js";
+import { saveCredentials, applyLoginDefaults } from "../lib/llm-oauth/store.js";
 import { collectTunnelStatus, decideTunnelChoice } from "../lib/cloudflare-tunnel/index.js";
 import {
   CONFIG_PAIRED_SECRET,
@@ -218,12 +218,13 @@ setupRoutes.post("/ai-provider", async (c) => {
     return c.json({ error: "Validation failed", details: parsed.error.flatten().fieldErrors }, 400);
   }
 
-  const { provider, apiKey, baseUrl, model, setAsPlanDefault, copilotAccountId, copilotModel, oauth } = parsed.data;
+  const { provider, apiKey, baseUrl, setAsPlanDefault, copilotAccountId, copilotModel, oauth } = parsed.data;
+  let model = parsed.data.model;
 
   if (oauth && apiKey) {
     return c.json({ error: "Send either apiKey or oauth, not both" }, 400);
   }
-  if (oauth && provider !== "anthropic") {
+  if (oauth && provider !== "anthropic" && provider !== "openai") {
     return c.json({ error: `Browser login is not available for provider "${provider}"` }, 400);
   }
 
@@ -237,6 +238,13 @@ setupRoutes.post("/ai-provider", async (c) => {
       if (err instanceof OAuthFlowError) return c.json({ error: err.message }, err.status);
       throw err;
     }
+    // The login must belong to the provider tile the admin picked.
+    if (oauthResult.def.providerType !== provider) {
+      return c.json({ error: "That login belongs to a different provider — start the login again." }, 400);
+    }
+    // A model picked for the API-key flow (e.g. gpt-4o) may not be callable with this login.
+    const { def } = oauthResult;
+    if (def.isModelSupported && (!model || !def.isModelSupported(model))) model = def.defaultModel;
   }
 
   if (apiKey) {
@@ -319,6 +327,7 @@ setupRoutes.post("/ai-provider", async (c) => {
         }
         if (oauthResult) {
           await saveCredentials(providerId, oauthResult.def, oauthResult.tokens);
+          await applyLoginDefaults(providerId, oauthResult.def);
         }
         // Write the user-typed model verbatim. The historic "rewrite to gpt-4o
         // for SDK compatibility" branch corrupted the upstream call for any BYOK

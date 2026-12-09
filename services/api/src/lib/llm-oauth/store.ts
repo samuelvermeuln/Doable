@@ -21,6 +21,7 @@ interface StoredCredentials {
   refreshToken: string | null;
   expiresAt: number | null;
   scopes: string[];
+  accountId?: string | null;
 }
 
 export async function saveCredentials(
@@ -33,6 +34,7 @@ export async function saveCredentials(
     refreshToken: tokens.refreshToken,
     expiresAt: tokens.expiresAt,
     scopes: tokens.scopes,
+    accountId: tokens.accountId ?? null,
   };
   const expiresAt = tokens.expiresAt ? new Date(tokens.expiresAt) : null;
   await sql`
@@ -49,6 +51,27 @@ export async function saveCredentials(
       account_label = COALESCE(EXCLUDED.account_label, ai_provider_oauth.account_label),
       updated_at = now()
   `;
+}
+
+/**
+ * Per-vendor settings a freshly created login-backed provider needs: the wire
+ * protocol the engine must use and the models this login can actually call
+ * (replacing the catalog preset's API-key models).
+ */
+export async function applyLoginDefaults(providerId: string, def: OAuthProviderDef): Promise<void> {
+  if (def.wireApi) {
+    await sql`UPDATE ai_providers SET wire_api = ${def.wireApi} WHERE id = ${providerId}`;
+  }
+  if (def.models && def.models.length > 0) {
+    await sql`DELETE FROM ai_provider_models WHERE provider_id = ${providerId}`;
+    for (const m of def.models) {
+      await sql`
+        INSERT INTO ai_provider_models (provider_id, model_id, display_name, supports_tools, supports_vision)
+        VALUES (${providerId}, ${m.id}, ${m.name}, true, false)
+        ON CONFLICT (provider_id, model_id) DO NOTHING
+      `;
+    }
+  }
 }
 
 /** Provider row that owns the tokens (itself, or the platform-default it was cloned from). */
@@ -91,12 +114,15 @@ async function refreshStored(
       ...t,
       // Some vendors omit a new refresh token when it isn't rotated.
       refreshToken: t.refreshToken ?? creds.refreshToken,
+      // A refresh response usually carries no id_token: keep the known account.
+      accountId: t.accountId ?? creds.accountId ?? null,
     });
     return {
       accessToken: t.accessToken,
       refreshToken: t.refreshToken ?? creds.refreshToken,
       expiresAt: t.expiresAt,
       scopes: t.scopes,
+      accountId: t.accountId ?? creds.accountId ?? null,
     };
   })().finally(() => refreshing.delete(providerId));
 
@@ -111,7 +137,7 @@ async function refreshStored(
 export async function getAccessToken(
   providerId: string,
   opts: { forceRefresh?: boolean } = {},
-): Promise<{ def: OAuthProviderDef; accessToken: string } | null> {
+): Promise<{ def: OAuthProviderDef; accessToken: string; accountId: string | null } | null> {
   const ownerId = await credentialOwner(providerId);
   const loaded = await loadCredentials(ownerId);
   if (!loaded) return null;
@@ -134,7 +160,7 @@ export async function getAccessToken(
       }
     }
   }
-  return { def: loaded.def, accessToken: creds.accessToken };
+  return { def: loaded.def, accessToken: creds.accessToken, accountId: creds.accountId ?? null };
 }
 
 // ─── Local proxy wiring ───────────────────────────────────────────────────

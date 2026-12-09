@@ -8,7 +8,9 @@ import { providerDiscovery, type ProviderConfig } from "../ai/provider-discovery
 import type { WorkspaceRole } from "@doable/shared";
 import { PROVIDER_BY_ID } from "@doable/shared/ai/provider-catalog.js";
 import { ENCRYPTION_KEY } from "../lib/secrets.js";
-import { withOAuthProxy } from "../lib/llm-oauth/store.js";
+import { withOAuthProxy, saveCredentials, applyLoginDefaults } from "../lib/llm-oauth/store.js";
+import { OAUTH_PROVIDERS } from "../lib/llm-oauth/registry.js";
+import { startLogin, completeLogin, OAuthFlowError } from "../lib/llm-oauth/flow.js";
 import { hasWorkspaceReadAccessViaProject } from "./projects/helpers.js";
 
 const aiSettings = aiSettingsQueries(sql, ENCRYPTION_KEY);
@@ -321,6 +323,117 @@ aiSettingsProviderRoutes.post("/:workspaceId/ai-settings/providers/:id/validate"
     },
   });
 });
+
+// ─── "Login in the browser" (OAuth) providers ─────────────
+// Same paste-back flow as the setup wizard (lib/llm-oauth), but creating a
+// regular ai_providers row in this workspace so it shows up in Connections and
+// can be chosen as a model source like any API-key provider.
+//
+//   GET  …/ai-settings/llm-oauth/providers → which presets offer browser login
+//   POST …/ai-settings/llm-oauth/start     → { sessionId, authUrl }
+//   POST …/ai-settings/llm-oauth/complete  → exchanges the pasted code and
+//                                            creates the provider (never
+//                                            returns tokens)
+
+aiSettingsProviderRoutes.get("/:workspaceId/ai-settings/llm-oauth/providers", async (c) => {
+  const workspaceId = c.req.param("workspaceId");
+  const err = await requireMember(workspaceId, c.get("userId"));
+  if (err) return c.json({ error: err }, 403);
+  return c.json({
+    data: Object.values(OAUTH_PROVIDERS).map((p) => ({
+      key: p.key,
+      presetId: p.presetId,
+      label: p.label,
+      notice: p.notice,
+      defaultModel: p.defaultModel,
+    })),
+  });
+});
+
+aiSettingsProviderRoutes.post(
+  "/:workspaceId/ai-settings/llm-oauth/start",
+  zValidator("json", z.object({ provider: z.string().min(1).max(40) })),
+  async (c) => {
+    const workspaceId = c.req.param("workspaceId");
+    const userId = c.get("userId");
+    const err = await requireMember(workspaceId, userId);
+    if (err) return c.json({ error: err }, 403);
+    try {
+      const { sessionId, authUrl } = startLogin(c.req.valid("json").provider, userId);
+      return c.json({ data: { sessionId, authUrl, expiresInSeconds: 600 } });
+    } catch (e) {
+      if (e instanceof OAuthFlowError) return c.json({ error: e.message }, e.status);
+      throw e;
+    }
+  },
+);
+
+const completeOAuthSchema = z.object({
+  sessionId: z.string().min(1).max(200),
+  input: z.string().min(1).max(4000),
+  label: z.string().trim().min(1).max(100),
+  scope: z.enum(["workspace", "user"]).default("user"),
+});
+
+aiSettingsProviderRoutes.post(
+  "/:workspaceId/ai-settings/llm-oauth/complete",
+  zValidator("json", completeOAuthSchema),
+  async (c) => {
+    const workspaceId = c.req.param("workspaceId");
+    const userId = c.get("userId");
+    const body = c.req.valid("json");
+
+    // Sharing a subscription with the whole workspace is an admin decision,
+    // exactly like sharing an API key.
+    const authErr = body.scope === "workspace"
+      ? await requireAdmin(workspaceId, userId)
+      : await requireMember(workspaceId, userId);
+    if (authErr) return c.json({ error: authErr }, 403);
+
+    // Exchange BEFORE creating anything: a bad/expired code must not leave a
+    // half-configured provider behind.
+    let result: Awaited<ReturnType<typeof completeLogin>>;
+    try {
+      result = await completeLogin(body.sessionId, body.input, userId);
+    } catch (e) {
+      if (e instanceof OAuthFlowError) return c.json({ error: e.message }, e.status);
+      throw e;
+    }
+    const { def, tokens } = result;
+
+    let providerId: string | null = null;
+    try {
+      const created = await aiSettings.addProvider({
+        workspaceId,
+        label: body.label,
+        providerType: def.providerType,
+        baseUrl: def.upstreamBaseUrl,
+        addedBy: userId,
+        presetId: def.presetId,
+        scope: body.scope,
+        ownerUserId: body.scope === "user" ? userId : null,
+      });
+      providerId = created.id;
+      await sql`
+        UPDATE ai_providers
+        SET auth_type = 'oauth', is_valid = true, updated_at = now()
+        WHERE id = ${created.id}
+      `;
+      await saveCredentials(created.id, def, tokens);
+      await applyLoginDefaults(created.id, def);
+
+      const { encrypted_api_key, encrypted_bearer_token, ...safe } = created;
+      return c.json({ data: { ...safe, auth_type: "oauth", is_valid: true } }, 201);
+    } catch (e) {
+      // Don't leave a provider that has no usable credentials.
+      if (providerId) {
+        await sql`DELETE FROM ai_providers WHERE id = ${providerId}`.catch(() => {});
+      }
+      console.error("[ai-settings] browser-login provider creation failed:", e instanceof Error ? e.message : e);
+      return c.json({ error: "Could not save the connection. Start the login again." }, 500);
+    }
+  },
+);
 
 // ─── Available Models ─────────────────────────────────────
 

@@ -17,6 +17,7 @@
 import { Hono } from "hono";
 import { getAccessToken, verifyProxyKey } from "../lib/llm-oauth/store.js";
 import type { OAuthProviderDef } from "../lib/llm-oauth/registry.js";
+import { adaptCodexBody } from "../lib/llm-oauth/codex.js";
 
 export const llmOauthProxyRoutes = new Hono({ strict: false });
 
@@ -58,6 +59,7 @@ function buildUpstreamHeaders(
   incoming: Headers,
   def: OAuthProviderDef,
   accessToken: string,
+  accountId: string | null,
 ): Headers {
   const h = new Headers();
   incoming.forEach((value, key) => {
@@ -71,6 +73,11 @@ function buildUpstreamHeaders(
     );
     beta.add(ANTHROPIC_OAUTH_BETA);
     h.set("anthropic-beta", [...beta].join(","));
+  }
+  if (def.key === "codex") {
+    h.set("originator", "codex_cli_rs");
+    h.set("accept", "text/event-stream");
+    if (accountId) h.set("chatgpt-account-id", accountId);
   }
   return h;
 }
@@ -88,6 +95,15 @@ llmOauthProxyRoutes.all("/:providerId/*", async (c) => {
     return c.json({ error: "OAuth login expired or missing — reconnect this provider in AI settings" }, 401);
   }
   const { def } = first;
+
+  // The ChatGPT backend has no /models listing. Answer locally so provider
+  // validation / model discovery work and show the models this login can call.
+  if (def.key === "codex" && c.req.method === "GET" && /\/models\/?$/.test(new URL(c.req.url).pathname)) {
+    return c.json({
+      object: "list",
+      data: (def.models ?? []).map((m) => ({ id: m.id, object: "model", owned_by: "openai" })),
+    });
+  }
 
   // Path after /__llm-oauth/<id>, query preserved.
   const prefix = `/__llm-oauth/${providerId}`;
@@ -108,26 +124,35 @@ llmOauthProxyRoutes.all("/:providerId/*", async (c) => {
         /* not JSON — forward untouched */
       }
     }
+    if (def.key === "codex" && body) {
+      try {
+        const parsed = JSON.parse(body) as Record<string, unknown>;
+        adaptCodexBody(parsed);
+        body = JSON.stringify(parsed);
+      } catch {
+        /* not JSON — forward untouched */
+      }
+    }
   }
 
-  const doFetch = (token: string) =>
+  const doFetch = (token: string, accountId: string | null) =>
     fetch(target, {
       method,
-      headers: buildUpstreamHeaders(c.req.raw.headers, def, token),
+      headers: buildUpstreamHeaders(c.req.raw.headers, def, token, accountId),
       body,
       signal: c.req.raw.signal,
     });
 
   let upstream: Response;
   try {
-    upstream = await doFetch(first.accessToken);
+    upstream = await doFetch(first.accessToken, first.accountId);
     // Token revoked/expired earlier than expected → refresh once and retry.
     if (upstream.status === 401) {
       const second = await getAccessToken(providerId, { forceRefresh: true });
       if (!second) {
         return c.json({ error: "OAuth login expired — reconnect this provider in AI settings" }, 401);
       }
-      upstream = await doFetch(second.accessToken);
+      upstream = await doFetch(second.accessToken, second.accountId);
     }
   } catch (err) {
     return c.json({ error: `Upstream unreachable: ${err instanceof Error ? err.message : String(err)}` }, 502);

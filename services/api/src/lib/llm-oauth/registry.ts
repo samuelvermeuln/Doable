@@ -16,7 +16,7 @@
  * terms of service — the setup UI surfaces a notice to the operator.
  */
 
-export type OAuthProviderKey = "claude";
+export type OAuthProviderKey = "claude" | "codex";
 
 export interface OAuthProviderDef {
   key: OAuthProviderKey;
@@ -40,6 +40,17 @@ export interface OAuthProviderDef {
   defaultModel: string;
   /** Warning shown to the operator before they connect. */
   notice: string;
+  /** Token endpoint body encoding. Default "json" (Anthropic); OpenAI expects RFC 6749 form posts. */
+  tokenEncoding?: "json" | "form";
+  /** Wire protocol the engine must speak to this vendor (ai_providers.wire_api). */
+  wireApi?: "responses";
+  /**
+   * Models this login can actually call. When set they replace the catalog
+   * preset's models (a ChatGPT login can't call gpt-4o, for example).
+   */
+  models?: { id: string; name: string }[];
+  /** True when `model` is callable with this login (used to ignore a stale API-key-era pick). */
+  isModelSupported?: (model: string) => boolean;
 }
 
 export const OAUTH_PROVIDERS: Record<OAuthProviderKey, OAuthProviderDef> = {
@@ -67,6 +78,38 @@ export const OAUTH_PROVIDERS: Record<OAuthProviderKey, OAuthProviderDef> = {
     defaultModel: "claude-sonnet-4-5",
     notice:
       "Uses your Claude subscription through Anthropic's Claude Code login. Anthropic's terms may restrict using subscription tokens outside their own apps, and access can be limited or revoked — use at your own risk. API key remains available as the supported option.",
+  },
+  codex: {
+    key: "codex",
+    label: "ChatGPT (Plus / Pro subscription)",
+    presetId: "openai",
+    providerType: "openai",
+    // The ChatGPT backend behind OpenAI's Codex CLI. It speaks the Responses
+    // API only (the proxy adds the headers/body fields it requires).
+    upstreamBaseUrl: "https://chatgpt.com/backend-api/codex",
+    authorizeUrl: "https://auth.openai.com/oauth/authorize",
+    tokenUrls: ["https://auth.openai.com/oauth/token"],
+    // The Codex CLI's public PKCE client. OpenAI only registers this exact
+    // loopback redirect for it, so the page after sign-in will fail to load —
+    // the operator copies that address back (paste-back flow).
+    clientId: "app_EMoamEEZ73f0CkXaXp7hrann",
+    redirectUri: "http://localhost:1455/auth/callback",
+    scopes: ["openid", "profile", "email", "offline_access"],
+    authorizeParams: {
+      id_token_add_organizations: "true",
+      codex_cli_simplified_flow: "true",
+      originator: "codex_cli_rs",
+    },
+    tokenEncoding: "form",
+    wireApi: "responses",
+    defaultModel: "gpt-5-codex",
+    models: [
+      { id: "gpt-5-codex", name: "GPT-5 Codex" },
+      { id: "gpt-5", name: "GPT-5" },
+    ],
+    isModelSupported: (m) => /^gpt-5/i.test(m),
+    notice:
+      "Uses your ChatGPT subscription through OpenAI's Codex CLI login (an undocumented endpoint). OpenAI's terms may restrict this outside their own apps, and it can change or stop working without notice — use at your own risk. After you sign in, the browser shows a page that fails to load (localhost:1455): that's expected — copy the full address from the address bar and paste it below. API key remains the supported option.",
   },
 };
 

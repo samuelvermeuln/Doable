@@ -16,6 +16,7 @@ import type { WizardStep, CategoryTab, ProviderWizardProps, WizardFormState } fr
 import { STEP_LABELS, STEP_ORDER, INITIAL_FORM_STATE, CUSTOM_OPENAI_PRESET, CUSTOM_OPENAI_PROVIDER_ID } from "./provider-wizard-types";
 import { StepChoose, StepConfigure, StepValidate, StepModels } from "./provider-wizard-steps";
 import { useProviderWizardModels } from "./use-provider-wizard-models";
+import { useWizardBrowserLogin } from "./use-wizard-browser-login";
 
 // ─── Main Component ──────────────────────────────────────────
 export function ProviderWizard({
@@ -85,6 +86,19 @@ export function ProviderWizard({
     (open: boolean) => handleOpenChangeRef.current(open),
     scope,
   );
+
+  // "Login in the browser" (only offered for presets the API lists, e.g. Claude).
+  const browser = useWizardBrowserLogin({
+    workspaceId,
+    open,
+    preset: selectedPreset,
+    scope,
+    label: form.label,
+    onConnected: () => {
+      onProviderAdded();
+      handleOpenChangeRef.current(false);
+    },
+  });
 
   // ─── Reset wizard when closed ──────────────────────────────
 
@@ -325,6 +339,8 @@ export function ProviderWizard({
               preset={selectedPreset}
               form={form}
               updateForm={updateForm}
+              browserLogin={browser.state}
+              browserLoginError={browser.error}
             />
           )}
 
@@ -361,7 +377,17 @@ export function ProviderWizard({
               Back
             </button>
             <div className="flex items-center gap-2">
-              {step === "configure" && (
+              {step === "configure" && browser.active && (
+                <button
+                  onClick={() => void browser.connect()}
+                  disabled={!browser.canConnect}
+                  className="flex items-center gap-1.5 rounded-lg bg-brand-600 px-4 py-2 text-sm font-medium text-white hover:bg-brand-500 disabled:opacity-50 transition-colors"
+                >
+                  {browser.connecting && <Loader2 className="h-4 w-4 animate-spin" />}
+                  Connect
+                </button>
+              )}
+              {step === "configure" && !browser.active && (
                 <button
                   onClick={goNext}
                   disabled={!canProceedToConfigure}

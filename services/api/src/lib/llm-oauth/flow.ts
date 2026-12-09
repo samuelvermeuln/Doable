@@ -39,6 +39,8 @@ export interface OAuthTokens {
   expiresAt: number | null;
   scopes: string[];
   accountLabel: string | null;
+  /** Vendor account id some upstreams need as a header (ChatGPT workspace id). */
+  accountId?: string | null;
 }
 
 export class OAuthFlowError extends Error {
@@ -141,7 +143,8 @@ export async function completeLogin(
   const tokens = await tokenRequest(def, {
     grant_type: "authorization_code",
     code,
-    state: p.state,
+    // Anthropic's token endpoint wants `state` echoed; RFC 6749 endpoints don't.
+    ...(def.tokenEncoding === "form" ? {} : { state: p.state }),
     redirect_uri: def.redirectUri,
     client_id: def.clientId,
     code_verifier: p.verifier,
@@ -154,7 +157,7 @@ export async function refreshTokens(def: OAuthProviderDef, refreshToken: string)
     grant_type: "refresh_token",
     refresh_token: refreshToken,
     client_id: def.clientId,
-    scope: def.scopes.join(" "),
+    ...(def.tokenEncoding === "form" ? {} : { scope: def.scopes.join(" ") }),
   });
 }
 
@@ -164,8 +167,31 @@ interface RawTokenResponse {
   expires_in?: number;
   scope?: string;
   account?: { email_address?: string; uuid?: string };
+  id_token?: string;
   error?: string;
   error_description?: string;
+}
+
+/**
+ * Reads the (unverified) claims of an id_token we just received directly from
+ * the issuer over TLS. Only used for a display label and the ChatGPT account id,
+ * never for authorization decisions.
+ */
+function idTokenInfo(idToken: string | undefined): { email: string | null; accountId: string | null } {
+  const none = { email: null, accountId: null };
+  if (!idToken) return none;
+  try {
+    const payload = idToken.split(".")[1];
+    if (!payload) return none;
+    const claims = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as Record<string, unknown>;
+    const auth = claims["https://api.openai.com/auth"] as { chatgpt_account_id?: unknown } | undefined;
+    return {
+      email: typeof claims.email === "string" ? claims.email : null,
+      accountId: typeof auth?.chatgpt_account_id === "string" ? auth.chatgpt_account_id : null,
+    };
+  } catch {
+    return none;
+  }
 }
 
 async function tokenRequest(def: OAuthProviderDef, body: Record<string, string>): Promise<OAuthTokens> {
@@ -176,8 +202,11 @@ async function tokenRequest(def: OAuthProviderDef, body: Record<string, string>)
     try {
       res = await fetch(url, {
         method: "POST",
-        headers: { "Content-Type": "application/json", Accept: "application/json" },
-        body: JSON.stringify(body),
+        headers: {
+          "Content-Type": def.tokenEncoding === "form" ? "application/x-www-form-urlencoded" : "application/json",
+          Accept: "application/json",
+        },
+        body: def.tokenEncoding === "form" ? new URLSearchParams(body).toString() : JSON.stringify(body),
         signal: AbortSignal.timeout(20_000),
       });
     } catch (err) {
@@ -196,12 +225,14 @@ async function tokenRequest(def: OAuthProviderDef, body: Record<string, string>)
     }
 
     if (res.ok && json.access_token) {
+      const idInfo = idTokenInfo(json.id_token);
       return {
         accessToken: json.access_token,
         refreshToken: json.refresh_token ?? null,
         expiresAt: typeof json.expires_in === "number" ? Date.now() + json.expires_in * 1000 : null,
         scopes: (json.scope ?? def.scopes.join(" ")).split(/[\s,]+/).filter(Boolean),
-        accountLabel: json.account?.email_address ?? null,
+        accountLabel: json.account?.email_address ?? idInfo.email,
+        accountId: idInfo.accountId,
       };
     }
 

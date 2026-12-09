@@ -8,6 +8,7 @@ import {
   Server,
 } from "lucide-react";
 import type { ProviderPreset, ModelPreset } from "@doable/shared";
+import { AuthModeToggle, BrowserLoginPanel, type BrowserLoginState } from "@/app/setup/steps/BrowserLogin";
 import { ProviderCard } from "./provider-card";
 import { ProviderIcon, PROVIDER_COLORS } from "./provider-icons";
 import {
@@ -154,14 +155,20 @@ export function StepConfigure({
   preset,
   form,
   updateForm,
+  browserLogin,
+  browserLoginError,
 }: {
   preset: ProviderPreset;
   form: WizardFormState;
   updateForm: (field: keyof WizardFormState, value: string) => void;
+  /** Present only for presets that offer "Login in the browser" (e.g. Claude subscription). */
+  browserLogin?: BrowserLoginState;
+  browserLoginError?: string | null;
 }) {
   const isAzure = preset.sdkType === "azure";
   const isLocal = preset.category === "local";
-  const requiresAuth = preset.authMethod !== "none";
+  const useBrowser = !!browserLogin && browserLogin.mode === "browser";
+  const requiresAuth = preset.authMethod !== "none" && !useBrowser;
   const brandColor = PROVIDER_COLORS[preset.id];
 
   return (
@@ -240,6 +247,19 @@ export function StepConfigure({
         </div>
       )}
 
+      {browserLogin && (
+        <AuthModeToggle mode={browserLogin.mode} onModeChange={browserLogin.onModeChange} />
+      )}
+
+      {useBrowser && browserLogin && (
+        <>
+          <BrowserLoginPanel state={browserLogin} />
+          {browserLoginError && (
+            <p role="alert" className="text-xs text-red-400">{browserLoginError}</p>
+          )}
+        </>
+      )}
+
       {requiresAuth && (
         <div>
           <label className="mb-1.5 block text-xs font-medium text-muted-foreground">API Key</label>
@@ -264,7 +284,7 @@ export function StepConfigure({
         </div>
       )}
 
-      {!requiresAuth && (
+      {!requiresAuth && !useBrowser && (
         <div className="rounded-lg border border-border bg-muted p-3">
           <p className="text-xs text-muted-foreground">
             No API key required. This provider runs locally on your machine.

@@ -41,6 +41,7 @@ import { PlanDefaultsPanel } from "./plan-defaults-panel";
 import { PlanLimitsPanel } from "./plan-limits-panel";
 import { EmbeddingProviderPanel } from "./embedding-provider-panel";
 import { IntegrationsAdminPanel } from "@/modules/integrations/integrations-admin-panel";
+import { AdminLlmConnections } from "@/modules/ai-settings/components/admin-llm-connections";
 import { FrameworksPanel } from "./frameworks-panel";
 import { AdminMfaPanel } from "./mfa-panel";
 import { SignupsPanel } from "./signups-panel";
@@ -433,7 +434,12 @@ export default function AdminPage() {
       {activeTab === "thumbnails" && <ThumbnailsPanel />}
       {activeTab === "copilot" && <CopilotSessionsPanel />}
       {activeTab === "email" && <EmailPanel />}
-      {activeTab === "integrations" && <IntegrationsAdminPanel />}
+      {activeTab === "integrations" && (
+        <div className="space-y-6">
+          <AdminLlmConnections />
+          <IntegrationsAdminPanel />
+        </div>
+      )}
 
       <ToastContainer toasts={toasts} onDismiss={dismissToast} />
     </div>
