@@ -16,7 +16,7 @@ import { defaultHostProbes, type HostProbes } from "./host-probes.js";
 import { readTunnelEnv, type TunnelEnv } from "./env.js";
 import { parseCloudflaredConfig } from "./parse-config.js";
 import { validateProbeUrl } from "./url-guard.js";
-import type { Check, ManagedBy, TunnelMode, TunnelState, TunnelStatus } from "./types.js";
+import type { AgentStatus, Check, ManagedBy, TunnelMode, TunnelState, TunnelStatus } from "./types.js";
 
 type Checks = TunnelStatus["checks"];
 
@@ -38,6 +38,8 @@ interface Collected {
   version: string | null;
   configErrors: string[];
   managedBy: ManagedBy;
+  /** Unit that actually runs cloudflared when the agent found/confirmed it. */
+  serviceName?: string;
 }
 
 function empty(managedBy: ManagedBy, detail: string): Collected {
@@ -203,9 +205,8 @@ async function collectExternalHost(te: TunnelEnv, probes: HostProbes): Promise<C
       : !s.config.valid
       ? { state: "invalid", detail: s.config.errors.join("; ") || "config failed validation" }
       : { state: "ok", detail: "config.yml valid on the host" };
-    c.checks.service = s.service.active
-      ? { state: "ok", detail: `${s.service.name} active on the host${s.service.enabled ? ", enabled at boot" : ""}` }
-      : { state: "stopped", detail: `${s.service.name} is not running on the host` };
+    c.checks.service = serviceCheck(s.service);
+    if (s.service.active && s.service.via === "systemd") c.serviceName = s.service.name;
 
     let conn: number | null = s.connection.checked ? s.connection.readyConnections : null;
     if (conn === null && te.metricsOrigin) {
@@ -245,6 +246,36 @@ async function collectExternalHost(te: TunnelEnv, probes: HostProbes): Promise<C
   c.unverifiable = true;
   c.checks = allUnverified("tunnel declared as external but no CLOUDFLARE_TUNNEL_AGENT_URL / CLOUDFLARE_TUNNEL_METRICS_URL is set");
   return c;
+}
+
+/** Explains what the agent found (or did not) so nobody has to read host logs. */
+function serviceCheck(svc: AgentStatus["service"]): Check {
+  if (svc.active) {
+    if (svc.via === "process") {
+      return {
+        state: "ok",
+        detail: `cloudflared is running on the host outside systemd (${svc.name}); it will not come back after a reboot. Run \`sudo cloudflared service install\` to manage it with systemd.`,
+      };
+    }
+    if (svc.via === "metrics") {
+      return { state: "ok", detail: "cloudflared is running on the host (found through its metrics endpoint; no systemd unit was identified)" };
+    }
+    return {
+      state: "ok",
+      detail: `${svc.name} active on the host${svc.discovered ? " (unit found automatically)" : ""}${svc.enabled ? ", enabled at boot" : ""}`,
+    };
+  }
+  if (svc.state === "unknown") {
+    return {
+      state: "stopped",
+      detail: "the agent could not query systemd and found no cloudflared process or metrics endpoint. Check `journalctl -u doable-tunnel-agent -n 30` on the host.",
+    };
+  }
+  const looked = svc.tried.length ? ` Looked at systemd units: ${svc.tried.join(", ")}; no running cloudflared process or metrics endpoint was found.` : "";
+  return {
+    state: "stopped",
+    detail: `${svc.name} is ${svc.state ?? "not running"} on the host.${looked}`,
+  };
 }
 
 // ─── verdict ────────────────────────────────────────────────────────────────
@@ -311,7 +342,7 @@ export async function collectTunnelStatus(deps: CollectDeps = {}): Promise<Tunne
     inContainer,
     checks: c.checks,
     configPath: te.configPath,
-    serviceName: te.serviceName,
+    serviceName: c.serviceName ?? te.serviceName,
     tunnelId: c.tunnelId,
     expectedHostname: te.expectedHostname,
     domainAssociated,

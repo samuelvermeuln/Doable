@@ -27,22 +27,42 @@ ingress:
 """
 
 
-def fake_runner(active=True, enabled=True, version_out="cloudflared version 2026.12.0 (built x)"):
+def fake_runner(active=True, enabled=True, version_out="cloudflared version 2026.12.0 (built x)",
+                units=None, unit_files=""):
+    """`units` maps unit name -> ActiveState for the discovery calls; `active`
+    answers is-active for the default `cloudflared` unit only."""
+    units = units or {}
+
     def run(argv):
         if argv[-1] == "--version":
             return 0, version_out
         if argv[:2] == ["systemctl", "is-active"]:
-            return (0, "active\n") if active else (3, "inactive\n")
+            name = argv[2]
+            if name == "cloudflared":
+                return (0, "active\n") if active else (3, "inactive\n")
+            st = units.get(name, "inactive")
+            return (0, "active\n") if st == "active" else (3, st + "\n")
         if argv[:2] == ["systemctl", "is-enabled"]:
             return (0, "enabled\n") if enabled else (1, "disabled\n")
+        if argv[:2] == ["systemctl", "show"]:
+            blocks = []
+            for n, st in units.items():
+                blocks.append("Id=%s.service\nActiveState=%s\nExecStart={ path=/usr/local/bin/cloudflared ; "
+                              "argv[]=/usr/local/bin/cloudflared tunnel run ; }\n" % (n, st))
+            blocks.append("Id=ssh.service\nActiveState=active\nExecStart={ path=/usr/sbin/sshd ; }\n")
+            return 0, "\n".join(blocks)
+        if argv[:2] == ["systemctl", "list-unit-files"]:
+            return 0, unit_files
         raise AssertionError("unexpected argv: %r" % (argv,))
     return run
 
 
-def collect(cfg_text=GOOD_CFG, binary="/usr/local/bin/cloudflared", active=True, ready=4, cred=True):
+def collect(cfg_text=GOOD_CFG, binary="/usr/local/bin/cloudflared", active=True, ready=4, cred=True,
+            service="cloudflared", units=None, procs=None, unit_files=""):
     return agent.collect_status(
-        "/etc/cloudflared/config.yml", "cloudflared",
-        run=fake_runner(active=active),
+        "/etc/cloudflared/config.yml", service,
+        run=fake_runner(active=active, units=units, unit_files=unit_files),
+        procs=(lambda: procs or []),
         http_ready=lambda origin: ready,
         which=lambda: binary,
         read_text=lambda p: cfg_text,
@@ -97,10 +117,72 @@ class Collect(unittest.TestCase):
         self.assertFalse(s["config"]["valid"])
         self.assertIn("not readable", s["config"]["errors"][0])
 
-    def test_service_stopped_skips_connection_probe(self):
-        s = collect(active=False)
+    def test_service_stopped_and_nothing_answering(self):
+        s = collect(active=False, ready=None)
         self.assertFalse(s["service"]["active"])
+        self.assertEqual(s["service"]["state"], "inactive")
         self.assertEqual(s["connection"], {"checked": False, "readyConnections": None})
+
+    # -- auto-discovery: the operator never has to know the unit name --
+    def test_default_unit_is_reported_as_not_discovered(self):
+        s = collect()
+        self.assertEqual(s["service"]["via"], "systemd")
+        self.assertFalse(s["service"]["discovered"])
+
+    def test_discovers_unit_with_a_different_name(self):
+        s = collect(active=False, units={"cloudflared-doable": "active"})
+        self.assertTrue(s["service"]["active"])
+        self.assertEqual(s["service"]["name"], "cloudflared-doable")
+        self.assertTrue(s["service"]["discovered"])
+        self.assertEqual(s["service"]["via"], "systemd")
+
+    def test_wrong_configured_unit_name_does_not_break_discovery(self):
+        s = collect(active=False, service="nonexistent", units={"my-tunnel": "active"})
+        self.assertEqual(s["service"]["name"], "my-tunnel")
+
+    def test_own_unit_name_is_never_used_as_the_tunnel(self):
+        s = collect(active=False, service="doable-tunnel-agent",
+                    units={"doable-tunnel-agent": "active"}, ready=None)
+        self.assertFalse(s["service"]["active"])
+        self.assertNotEqual(s["service"]["name"], "doable-tunnel-agent")
+
+    def test_non_cloudflared_units_are_ignored(self):
+        s = collect(active=False, ready=None)  # only ssh.service is active in the fake
+        self.assertFalse(s["service"]["active"])
+
+    def test_stopped_unit_found_in_unit_files(self):
+        s = collect(active=False, ready=None, units={},
+                    unit_files="cloudflared-old.service enabled enabled\nssh.service enabled enabled\n")
+        self.assertFalse(s["service"]["active"])
+        self.assertEqual(s["service"]["name"], "cloudflared-old")
+        self.assertIn("cloudflared-old", s["service"]["tried"])
+
+    def test_process_outside_systemd_is_detected(self):
+        s = collect(active=False, ready=2, procs=[{"pid": 321, "unit": None}])
+        self.assertTrue(s["service"]["active"])
+        self.assertEqual(s["service"]["via"], "process")
+        self.assertIn("outside systemd", s["service"]["state"])
+
+    def test_running_daemon_found_through_metrics_when_nothing_else_is_visible(self):
+        s = collect(active=False, ready=3)
+        self.assertTrue(s["service"]["active"])
+        self.assertEqual(s["service"]["via"], "metrics")
+        self.assertEqual(s["connection"]["readyConnections"], 3)
+
+    def test_find_processes_reads_proc_layout(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            for pid, argv, cg in (("10", "/usr/local/bin/cloudflared\0--no-autoupdate\0tunnel\0run\0",
+                                   "0::/system.slice/tunnel-x.service\n"),
+                                  ("11", "/usr/sbin/sshd\0-D\0", "0::/system.slice/ssh.service\n"),
+                                  ("12", "/usr/local/bin/cloudflared\0--version\0", "0::/user.slice\n")):
+                os.makedirs(os.path.join(d, pid))
+                with open(os.path.join(d, pid, "cmdline"), "w") as f:
+                    f.write(argv)
+                with open(os.path.join(d, pid, "cgroup"), "w") as f:
+                    f.write(cg)
+            found = agent.find_processes(d)
+        self.assertEqual(found, [{"pid": 10, "unit": "tunnel-x"}])
 
     def test_connection_lost(self):
         self.assertEqual(collect(ready=0)["connection"]["readyConnections"], 0)

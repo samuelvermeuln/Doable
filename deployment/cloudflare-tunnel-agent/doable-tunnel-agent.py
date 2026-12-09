@@ -14,7 +14,11 @@ this host?" — through a deliberately tiny interface:
   * NO command execution surface: it runs only these fixed argv, never a shell
     and never anything derived from the request:
         systemctl is-active|is-enabled <unit>
+        systemctl show *.service --property=Id,ActiveState,ExecStart
+        systemctl list-unit-files --type=service
         cloudflared --version
+    plus read-only looks at /proc/<pid>/{cmdline,cgroup} to find the daemon
+    when it is not run by the unit we expected (auto-discovery)
   * it NEVER reads or returns the tunnel credentials JSON or cert.pem — it only
     stat()s the path declared in `credentials-file:` to say "present: yes/no"
   * it listens on a single interface (default: the docker bridge gateway), not
@@ -44,6 +48,9 @@ UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]
 UNIT_RE = re.compile(r"^[A-Za-z0-9_.@-]{1,64}$")
 FALLBACK_BIN_DIRS = ("/usr/local/bin", "/usr/bin", "/bin", "/opt/cloudflared")
 MIN_TOKEN_LEN = 32
+OWN_UNIT = "doable-tunnel-agent"
+DEFAULT_UNIT = "cloudflared"
+METRICS_PORTS = range(20241, 20246)
 
 
 # ─── config.yml (subset parser — mirrors services/api/.../parse-config.ts) ───
@@ -173,6 +180,130 @@ def find_binary(name: str = "cloudflared") -> Optional[str]:
     return None
 
 
+def _parse_show(out: str) -> List[Dict[str, str]]:
+    """`systemctl show` prints blank-line separated KEY=VALUE blocks."""
+    blocks: List[Dict[str, str]] = []
+    cur: Dict[str, str] = {}
+    for line in out.splitlines():
+        if not line.strip():
+            if cur:
+                blocks.append(cur)
+                cur = {}
+            continue
+        k, _, v = line.partition("=")
+        cur[k] = v
+    if cur:
+        blocks.append(cur)
+    return blocks
+
+
+def discover_units(run: Runner) -> List[Dict[str, object]]:
+    """Find systemd units that run cloudflared, whatever they are called."""
+    found: Dict[str, Dict[str, object]] = {}
+    code, out = run(["systemctl", "show", "*.service", "--no-pager",
+                     "--property=Id,ActiveState,ExecStart"])
+    if code == 0:
+        for b in _parse_show(out[:2_000_000]):
+            uid = b.get("Id", "")
+            name = uid[:-8] if uid.endswith(".service") else uid
+            if not UNIT_RE.match(name) or name == OWN_UNIT:
+                continue
+            if "cloudflared" in b.get("ExecStart", "") or "cloudflared" in name.lower():
+                found[name] = {"active": b.get("ActiveState") == "active",
+                               "state": b.get("ActiveState", "unknown")}
+    # Stopped units may not be loaded, so `show` can miss them: check unit files too.
+    code, out = run(["systemctl", "list-unit-files", "--type=service", "--no-legend", "--no-pager"])
+    if code == 0:
+        for line in out[:2_000_000].splitlines():
+            uid = line.split(None, 1)[0] if line.strip() else ""
+            name = uid[:-8] if uid.endswith(".service") else uid
+            if name and name != OWN_UNIT and UNIT_RE.match(name) and "cloudflare" in name.lower() \
+                    and name not in found:
+                c, o = run(["systemctl", "is-active", name])
+                found[name] = {"active": c == 0 and o.strip() == "active",
+                               "state": o.strip() or "unknown"}
+    return [dict(v, name=n) for n, v in found.items()]
+
+
+def find_processes(proc_dir: str = "/proc") -> List[Dict[str, object]]:
+    """cloudflared tunnel processes visible on this host (read-only /proc)."""
+    out: List[Dict[str, object]] = []
+    try:
+        entries = os.listdir(proc_dir)
+    except OSError:
+        return out
+    for pid in entries[:30000]:
+        if not pid.isdigit():
+            continue
+        try:
+            with open("%s/%s/cmdline" % (proc_dir, pid), "rb") as f:
+                argv = f.read(8192).decode("utf-8", "replace").split("\0")
+        except OSError:
+            continue
+        if not argv or os.path.basename(argv[0]) != "cloudflared" or "tunnel" not in argv:
+            continue
+        unit = None
+        try:
+            with open("%s/%s/cgroup" % (proc_dir, pid), "r", encoding="utf-8") as f:
+                m = re.search(r"/([A-Za-z0-9_.@-]+)\.service\b", f.read(4096))
+            unit = m.group(1) if m else None
+        except OSError:
+            pass
+        out.append({"pid": int(pid), "unit": unit})
+        if len(out) >= 10:
+            break
+    return out
+
+
+def resolve_service(preferred: str, run: Runner,
+                    procs: Callable[[], List[Dict[str, object]]]) -> Dict[str, object]:
+    """Work out how cloudflared is run on this host, without being told.
+
+    Order: the configured/default unit -> any unit that executes cloudflared ->
+    a bare cloudflared process. The answer says what was tried so the wizard
+    can show it instead of the operator hunting through logs.
+    """
+    pref = preferred if preferred and preferred not in ("auto", OWN_UNIT) and UNIT_RE.match(preferred) \
+        else DEFAULT_UNIT
+    tried: List[str] = [pref]
+
+    def unit_state(name: str) -> Tuple[bool, str, Optional[bool]]:
+        code, out = run(["systemctl", "is-active", name])
+        state = out.strip() or ("unknown" if code is None else "inactive")
+        code2, out2 = run(["systemctl", "is-enabled", name])
+        enabled = (out2.strip() == "enabled") if code2 is not None else None
+        return code == 0 and state == "active", state, enabled
+
+    active, state, enabled = unit_state(pref)
+    if active:
+        return {"name": pref, "active": True, "enabled": enabled, "state": state,
+                "via": "systemd", "discovered": False, "tried": tried}
+
+    cands = discover_units(run)
+    cands.sort(key=lambda c: (not c["active"], c["name"] != pref))
+    for c in cands:
+        if c["name"] not in tried:
+            tried.append(str(c["name"]))
+    best = cands[0] if cands else None
+    if best and best["active"]:
+        _, _, en = unit_state(str(best["name"]))
+        return {"name": best["name"], "active": True, "enabled": en, "state": "active",
+                "via": "systemd", "discovered": True, "tried": tried}
+
+    ps = procs()
+    if ps:
+        unit = ps[0].get("unit")
+        return {"name": unit or "process %s" % ps[0]["pid"], "active": True, "enabled": None,
+                "state": "running" if unit else "running outside systemd",
+                "via": "process", "discovered": True, "tried": tried}
+
+    if best:
+        return {"name": best["name"], "active": False, "enabled": None, "state": str(best["state"]),
+                "via": None, "discovered": True, "tried": tried}
+    return {"name": pref, "active": False, "enabled": enabled, "state": state,
+            "via": None, "discovered": False, "tried": tried}
+
+
 def collect_status(
     config_path: str,
     service: str,
@@ -181,7 +312,10 @@ def collect_status(
     which: Callable[[], Optional[str]] = find_binary,
     read_text: Callable[[str], Optional[str]] = None,  # type: ignore[assignment]
     isfile: Callable[[str], bool] = os.path.isfile,
+    procs: Callable[[], List[Dict[str, object]]] = None,  # type: ignore[assignment]
 ) -> Dict[str, object]:
+    if procs is None:
+        procs = find_processes
     if read_text is None:
         def read_text(path: str) -> Optional[str]:  # type: ignore[misc]
             try:
@@ -219,32 +353,30 @@ def collect_status(
         cfg["credentialsFilePresent"] = bool(isinstance(cred, str) and isfile(cred))
         metrics = parsed["metrics"]
 
-    active, enabled = False, None
-    if UNIT_RE.match(service):
-        code, out = run(["systemctl", "is-active", service])
-        active = code == 0 and out.strip() == "active"
-        code2, out2 = run(["systemctl", "is-enabled", service])
-        if code2 is not None:
-            enabled = out2.strip() == "enabled"
+    svc = resolve_service(service, run, procs)
 
+    # The daemon's own /ready answers even when we could not identify the unit
+    # (other unit name, started by hand, systemd not visible from the sandbox).
     ready = None
     checked = False
-    if active:
-        candidates = []
-        if isinstance(metrics, str) and re.match(r"^[A-Za-z0-9_.\-]+:\d{1,5}$", metrics):
-            candidates.append("http://" + metrics)
-        candidates += ["http://127.0.0.1:%d" % p for p in range(20241, 20246)]
-        for origin in candidates:
-            n = http_ready(origin)
-            if n is not None:
-                ready, checked = n, True
-                break
+    candidates = []
+    if isinstance(metrics, str) and re.match(r"^[A-Za-z0-9_.\-]+:\d{1,5}$", metrics):
+        candidates.append("http://" + metrics)
+    candidates += ["http://127.0.0.1:%d" % p for p in METRICS_PORTS]
+    for origin in candidates:
+        n = http_ready(origin)
+        if n is not None:
+            ready, checked = n, True
+            break
+    if checked and not svc["active"]:
+        svc["active"], svc["via"] = True, "metrics"
+        svc["state"] = "running (found through its metrics endpoint)"
 
     return {
         "version": CONTRACT_VERSION,
         "binary": {"installed": bool(bin_path), "path": bin_path, "version": version},
         "config": cfg,
-        "service": {"name": service, "active": active, "enabled": enabled},
+        "service": svc,
         "connection": {"checked": checked, "readyConnections": ready},
     }
 
@@ -312,7 +444,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--token-file", default=os.environ.get("DOABLE_TUNNEL_AGENT_TOKEN_FILE"),
                     help="file containing the bearer token (preferred over the env var)")
     ap.add_argument("--config", default=os.environ.get("CLOUDFLARED_CONFIG", "/etc/cloudflared/config.yml"))
-    ap.add_argument("--service", default=os.environ.get("CLOUDFLARED_SERVICE", "cloudflared"))
+    ap.add_argument("--service", default=os.environ.get("CLOUDFLARED_SERVICE", "auto"))
     ap.add_argument("--allow-any-interface", action="store_true",
                     help="permit binding 0.0.0.0 / :: (not recommended)")
     args = ap.parse_args(argv)

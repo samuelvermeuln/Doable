@@ -3,6 +3,13 @@
 # Run as root:  sudo ./install.sh [--listen 172.17.0.1:9477]
 # Prints the token ONCE the first time; set the same value as
 # CLOUDFLARE_TUNNEL_AGENT_TOKEN in the Doable environment.
+#
+# Fully automatic: the agent finds the cloudflared unit/process by itself (no
+# unit name needed), this script (re)starts it so new code/config always apply,
+# makes config.yml readable for the agent if it is not, and finishes with a
+# self-check that prints exactly what the Doable panel will see.
+#   --service <unit>   only if you want to pin the unit name (rarely needed)
+#   DOABLE_AGENT_NO_CHMOD=1   never touch /etc/cloudflared permissions
 set -euo pipefail
 
 [ "$(id -u)" -eq 0 ] || { echo "run as root (sudo)" >&2; exit 1; }
@@ -52,16 +59,28 @@ if [ ! -s "$CONF/token" ]; then
   NEW_TOKEN=1
 fi
 chmod 0600 "$CONF/token"
-# Keep a previously chosen unit name when re-running without --service.
-if [ -z "$SERVICE" ] && [ -f "$CONF/agent.env" ]; then
-  SERVICE="$(sed -n 's/^CLOUDFLARED_SERVICE=//p' "$CONF/agent.env" | head -n1)"
-fi
-SERVICE="${SERVICE:-cloudflared}"
+# "auto" = the agent discovers how cloudflared runs. The agent's own unit name
+# is never a valid answer (an earlier mistake: passing it made the panel check itself).
+case "$SERVICE" in doable-tunnel-agent|doable-tunnel-agent.service) SERVICE="" ;; esac
+SERVICE="${SERVICE:-auto}"
 printf 'DOABLE_TUNNEL_AGENT_LISTEN=%s\nCLOUDFLARED_SERVICE=%s\n' "$LISTEN" "$SERVICE" > "$CONF/agent.env"
 chmod 0644 "$CONF/agent.env"
 
+# The agent runs as an unprivileged dynamic user and must be able to read
+# config.yml (no secrets in it; the credentials JSON stays private, never touched).
+# Only ever ADDS read/search permission for "other"; never removes anything.
+CFGDIR=/etc/cloudflared
+CFG=$CFGDIR/config.yml
+if [ -f "$CFG" ] && [ "${DOABLE_AGENT_NO_CHMOD:-0}" != "1" ]; then
+  [ "$(stat -c %A "$CFG" | cut -c8)" = "r" ] || { chmod o+r "$CFG" && echo "made $CFG readable for the agent (chmod o+r)"; }
+  [ "$(stat -c %A "$CFGDIR" | cut -c10)" = "x" ] || { chmod o+x "$CFGDIR" && echo "made $CFGDIR searchable for the agent (chmod o+x)"; }
+fi
+
 systemctl daemon-reload
-systemctl enable --now doable-tunnel-agent.service
+systemctl enable doable-tunnel-agent.service >/dev/null 2>&1 || true
+# restart (not just "enable --now"): a service that is already running would
+# otherwise keep the OLD code, token and settings.
+systemctl restart doable-tunnel-agent.service
 sleep 1
 systemctl --no-pager --lines=5 status doable-tunnel-agent.service || true
 
@@ -76,22 +95,42 @@ fi
 echo "Firewall: allow ONLY the docker subnets to reach it, e.g."
 echo "  sudo ufw allow from 172.16.0.0/12 to any port ${LISTEN##*:} proto tcp"
 
-# ── Diagnostics (read-only; nothing here changes your cloudflared setup) ──
-CFG=/etc/cloudflared/config.yml
-if [ -f "$CFG" ] && [ "$(stat -c %A "$CFG" | cut -c8)" != "r" ]; then
-  echo
-  echo "WARNING: $CFG is not world-readable, so the agent (unprivileged user) cannot"
-  echo "validate it and Doable will report 'invalid config'. config.yml holds no secrets"
-  echo "(the credentials JSON is a separate file and stays private). To fix:"
-  echo "  sudo chmod 644 $CFG"
-fi
-if ! systemctl cat "$SERVICE.service" >/dev/null 2>&1; then
-  echo
-  echo "WARNING: no systemd unit named '$SERVICE' was found. If cloudflared runs under"
-  echo "another unit name, re-run with:  --service <unit-name>"
-  echo "(find it with: systemctl list-units | grep -i cloudflared)."
-  echo "If cloudflared is not run by systemd, Doable cannot report it as a running service."
-elif ! systemctl is-active --quiet "$SERVICE.service"; then
-  echo
-  echo "NOTE: unit '$SERVICE' exists but is not active (state: $(systemctl is-active "$SERVICE.service" || true))."
-fi
+# ── Self-check: ask the agent what the Doable panel will see ──
+echo
+echo "== What Doable will see =="
+HOSTPORT="$LISTEN"
+python3 - "$HOSTPORT" "$CONF/token" "$CFG" <<'PY' || true
+import json, sys, time, urllib.request, urllib.error
+hostport, token_file, cfg = sys.argv[1:4]
+token = open(token_file).read().strip()
+last = None
+for _ in range(6):
+    try:
+        req = urllib.request.Request("http://%s/v1/status" % hostport, headers={"authorization": "Bearer " + token})
+        d = json.load(urllib.request.urlopen(req, timeout=4))
+        break
+    except Exception as e:  # agent may still be starting
+        last, d = e, None
+        time.sleep(1)
+if d is None:
+    print("  agent did not answer on %s (%s). Check: journalctl -u doable-tunnel-agent -n 30" % (hostport, last))
+    sys.exit(0)
+b, c, sv, cn = d["binary"], d["config"], d["service"], d["connection"]
+ok = lambda v: "OK     " if v else "PROBLEM"
+print("  %s cloudflared binary : %s" % (ok(b["installed"]), b.get("path") or "not found"))
+cfg_msg = "valid" if c["valid"] else ("; ".join(c.get("errors") or []) or "invalid")
+print("  %s config.yml         : %s" % (ok(c["exists"] and c["valid"]), cfg_msg))
+print("  %s tunnel / hostnames : %s  %s" % (ok(bool(c.get("tunnelId"))), c.get("tunnelId") or "-", ", ".join(c.get("hostnames") or [])))
+how = {"systemd": "systemd unit '%s'" % sv.get("name"), "process": "process outside systemd", "metrics": "metrics endpoint"}.get(sv.get("via"))
+print("  %s cloudflared running: %s" % (ok(sv["active"]), how if sv["active"] else "NOT FOUND (looked at units: %s; processes; metrics ports 20241-20245)" % ", ".join(sv.get("tried") or ["cloudflared"])))
+print("  %s connections        : %s" % (ok((cn.get("readyConnections") or 0) > 0), cn.get("readyConnections") if cn.get("checked") else "unknown"))
+if not sv["active"]:
+    print("\n  cloudflared is not running on this host. Start/enable it with:")
+    print("    sudo cloudflared service install      # only if no unit exists yet")
+    print("    sudo systemctl enable --now cloudflared")
+elif sv.get("via") == "process":
+    print("\n  cloudflared runs outside systemd, so it will NOT survive a reboot. To manage it with systemd:")
+    print("    sudo cloudflared service install")
+PY
+echo
+echo "Next: put the token above in the Doable environment, redeploy, and press re-check on /setup."

@@ -31,6 +31,25 @@ CLOUDFLARE_TUNNEL_AGENT_URL=http://host.docker.internal:9477
 CLOUDFLARE_TUNNEL_AGENT_TOKEN=<token>
 ```
 
+## Zero configuration, automatic diagnosis
+
+* **No unit name needed.** The agent discovers cloudflared on its own: default `cloudflared` unit → any unit whose
+  `ExecStart` runs cloudflared → a `cloudflared tunnel` process outside systemd → the daemon's `/ready` metrics port.
+* **`install.sh` finishes with a self-check** ("What Doable will see") listing binary / config / tunnel / running / connections,
+  so you do not need to copy logs anywhere. Re-running it is always safe: it keeps the token, **restarts** the agent
+  (a running agent keeps its old code until restarted) and makes `config.yml` readable for the agent (adds `o+r`/`o+x`
+  only; never touches the credentials JSON; `DOABLE_AGENT_NO_CHMOD=1` disables).
+* `--service <unit>` exists only to pin a unit manually. **Never pass `doable-tunnel-agent`** (that is this agent's own unit;
+  it is ignored).
+
+| Panel says | Meaning / fix |
+|---|---|
+| config "not readable by the agent user" | re-run `install.sh` (fixes it) |
+| service "stopped … Looked at systemd units: …" | cloudflared is not running on the host: `sudo cloudflared service install && sudo systemctl enable --now cloudflared` |
+| "running outside systemd" | works, but dies on reboot: `sudo cloudflared service install` |
+| "agent could not query systemd" | `journalctl -u doable-tunnel-agent -n 30` |
+| "cannot reach / rejected the token" | firewall rule above; token equal on both sides |
+
 Manual check from the host:
 
 ```bash

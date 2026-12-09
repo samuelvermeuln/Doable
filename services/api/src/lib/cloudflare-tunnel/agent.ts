@@ -50,6 +50,10 @@ export function parseAgentStatus(json: unknown): AgentStatus | null {
       name: strOrNull(service.name) ?? "cloudflared",
       active: service.active,
       enabled: typeof service.enabled === "boolean" ? service.enabled : null,
+      state: strOrNull(service.state),
+      via: service.via === "systemd" || service.via === "process" || service.via === "metrics" ? service.via : null,
+      discovered: boolOr(service.discovered, false),
+      tried: list(service.tried, 8),
     },
     connection: {
       checked: boolOr(connection.checked, false),

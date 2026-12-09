@@ -518,3 +518,47 @@ test("choice gate: verified-connected passes; unverified needs explicit acknowle
   const notInstalled = await collectTunnelStatus({ env: {}, probes: probes({ bin: null, config: null }) });
   assert.deepEqual(decideTunnelChoice(notInstalled, true), { ok: false });
 });
+
+// ─── host agent: automatic discovery of how cloudflared is run ─────────────
+
+const hostAgentFetch = (service: Record<string, unknown>, over: Record<string, unknown> = {}) =>
+  fakeFetch({
+    "http://host.docker.internal:9477/v1/status": {
+      status: 200,
+      body: agentBody({ service, ...over }),
+    },
+  });
+
+test("host agent found the tunnel under a different unit name → connected, no manual step", async () => {
+  const f = hostAgentFetch({ name: "cloudflared-doable", active: true, enabled: true, state: "active", via: "systemd", discovered: true, tried: ["cloudflared", "cloudflared-doable"] });
+  const s = await collectTunnelStatus({ env: HOST_AGENT_ENV, probes: probes({ container: true, fetchImpl: f }) });
+  assert.equal(s.state, "connected");
+  assert.match(s.checks.service.detail ?? "", /cloudflared-doable/);
+  assert.match(s.checks.service.detail ?? "", /found automatically/);
+});
+
+test("host agent: cloudflared running outside systemd → still connected, with a persistence hint", async () => {
+  const f = hostAgentFetch({ name: "process 321", active: true, enabled: null, state: "running outside systemd", via: "process", discovered: true, tried: ["cloudflared"] });
+  const s = await collectTunnelStatus({ env: HOST_AGENT_ENV, probes: probes({ container: true, fetchImpl: f }) });
+  assert.equal(s.state, "connected");
+  assert.match(s.checks.service.detail ?? "", /outside systemd/);
+  assert.match(s.checks.service.detail ?? "", /service install/);
+});
+
+test("host agent: nothing found → stopped, and the panel lists exactly what was checked", async () => {
+  const f = hostAgentFetch(
+    { name: "cloudflared", active: false, enabled: false, state: "inactive", via: null, discovered: false, tried: ["cloudflared", "cloudflared-old"] },
+    { connection: { checked: false, readyConnections: null } },
+  );
+  const s = await collectTunnelStatus({ env: HOST_AGENT_ENV, probes: probes({ container: true, fetchImpl: f }) });
+  assert.equal(s.state, "stopped");
+  assert.match(s.checks.service.detail ?? "", /inactive/);
+  assert.match(s.checks.service.detail ?? "", /cloudflared, cloudflared-old/);
+  assert.match(s.checks.service.detail ?? "", /no running cloudflared process/);
+});
+
+test("host agent: old agent without the new fields still works", async () => {
+  const f = hostAgentFetch({ name: "cloudflared", active: true, enabled: true });
+  const s = await collectTunnelStatus({ env: HOST_AGENT_ENV, probes: probes({ container: true, fetchImpl: f }) });
+  assert.equal(s.state, "connected");
+});

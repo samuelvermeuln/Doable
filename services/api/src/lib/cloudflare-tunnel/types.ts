@@ -131,7 +131,19 @@ export interface AgentStatus {
     hostnames: string[];
     credentialsFilePresent: boolean;
   };
-  service: { name: string; active: boolean; enabled: boolean | null };
+  service: {
+    name: string;
+    active: boolean;
+    enabled: boolean | null;
+    /** Raw systemd state / description, e.g. "inactive", "failed", "running outside systemd". */
+    state: string | null;
+    /** How the agent found the daemon running. */
+    via: "systemd" | "process" | "metrics" | null;
+    /** The unit was found by the agent itself, not the default/configured name. */
+    discovered: boolean;
+    /** Unit names the agent looked at (for the "what was checked" detail). */
+    tried: string[];
+  };
   connection: { checked: boolean; readyConnections: number | null };
 }
 

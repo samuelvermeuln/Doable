@@ -139,10 +139,30 @@ hostnames, `systemctl is-active|is-enabled`, and the live connection count read 
 daemon's local `/ready`. It is deliberately tiny:
 
 * one endpoint, `GET /v1/status`; bearer token (≥ 32 chars, constant-time compare); other paths 404, other verbs 405
-* no command execution surface: only `systemctl is-active|is-enabled <unit>` and `cloudflared --version`, fixed argv, no shell
+* no command execution surface: only `systemctl is-active|is-enabled <unit>`, `systemctl show *.service`, `systemctl list-unit-files` and `cloudflared --version`, fixed argv, no shell; plus read-only looks at `/proc/<pid>/{cmdline,cgroup}`
 * **never opens** the credentials JSON or `cert.pem` (it `stat()`s the declared path to say "present: yes/no")
 * binds the docker bridge gateway (default `172.17.0.1:9477`), refuses `0.0.0.0` unless forced
 * runs as a systemd `DynamicUser` with an empty capability set, `ProtectSystem=strict`, `/root` and `/home` inaccessible; the token is a systemd credential, not an env var
+
+**You never have to know the unit name.** The agent finds how cloudflared runs by itself, in this order:
+the default `cloudflared` unit → any systemd unit whose `ExecStart` runs cloudflared (any name) → a
+`cloudflared tunnel …` process outside systemd → the daemon's own `/ready` on `127.0.0.1:20241-20245`
+(or the `metrics:` address from `config.yml`). The panel shows what was found (*"unit found automatically"*,
+*"running outside systemd"*) or, if nothing, exactly which units/processes/ports were checked. Pin a unit only
+if you really want to: `install.sh --service <unit>` (the agent's own unit name is ignored).
+
+`install.sh` is also fully automatic about the rest: it **restarts** the agent every run (so new code/settings always apply),
+makes `config.yml` readable for the agent if it is not (only adds `o+r` on the file and `o+x` on `/etc/cloudflared`;
+the credentials JSON is never touched; opt out with `DOABLE_AGENT_NO_CHMOD=1`), and ends with a self-check that prints what
+the panel will see:
+
+```
+== What Doable will see ==
+  OK      cloudflared binary : /usr/local/bin/cloudflared
+  OK      config.yml         : valid
+  OK      tunnel / hostnames : 00252c27-…  doable.holdingtech.com.br
+  PROBLEM cloudflared running: NOT FOUND (looked at units: cloudflared; processes; metrics ports 20241-20245)
+```
 
 If the agent runs fine but Doable says *"cannot reach"*: check the firewall rule above and
 that `docker network inspect <net>` is inside `172.16.0.0/12`; otherwise change `--listen`
@@ -268,14 +288,16 @@ never passes `--overwrite-dns` and never deletes records.
 | "Cannot reach the tunnel's status source" | agent/daemon running? URL host passes the SSRF rules? firewall allows the docker subnet → port? token equal on both sides ("agent rejected the token")? |
 | `connected` but the site is 502/404 | `ingress` service/port wrong, or hostname not routed (wizard shows *"not found in this tunnel's ingress rules"*) |
 | `running_unverified` | add `metrics:` to `config.yml` (A) or use the agent (C1) |
-| `invalid_config` | `cloudflared --config <path> tunnel ingress validate`; last rule must be a catch-all `http_status:404` |
+| `invalid_config` | `cloudflared --config <path> tunnel ingress validate`; last rule must be a catch-all `http_status:404`. With the host agent: *"config.yml … not readable by the agent user"* → re-run `install.sh` (it fixes the permission), or `sudo chmod o+r /etc/cloudflared/config.yml && sudo chmod o+x /etc/cloudflared` |
+| Host agent: service "stopped" but the tunnel works | the panel text lists what was checked. Re-run `install.sh` (restarts the agent so the latest discovery logic runs; an agent started before an update keeps the old code!) and read its **What Doable will see** block. If cloudflared really is not running: `sudo cloudflared service install && sudo systemctl enable --now cloudflared` |
+| Panel still shows the old error after changing anything on the host | the panel only re-reads on **re-check**; the agent only reloads on restart: `sudo systemctl restart doable-tunnel-agent` |
 | `disconnected` | `journalctl -u cloudflared -n 50` / `docker logs`; outbound 7844 (TCP+UDP) open? |
 | Site fails after setting `DOABLE_ORIGIN_ALLOWED_SOURCES` | wrong source → unset it, redeploy, re-run `discover-origin-source.sh` |
 
 ## 10. Maintenance
 
 * **Update cloudflared** — host: `sudo apt-get install --only-upgrade cloudflared && sudo systemctl restart cloudflared`; container: bump `CLOUDFLARED_VERSION` and redeploy. Afterwards confirm with `cloudflared tunnel info <name>` (host) or `docker logs <cloudflared>` (container).
-* **Update the agent** — pull the repo, re-run `sudo deployment/cloudflare-tunnel-agent/install.sh` (idempotent, keeps the token).
+* **Update the agent** — re-run the one-liner from §C1 (or `sudo deployment/cloudflare-tunnel-agent/install.sh` from a checkout). Idempotent: keeps the token, restarts the agent, prints the self-check.
 * **Rotate the agent token** — `sudo rm /etc/doable-tunnel-agent/token && sudo deployment/cloudflare-tunnel-agent/install.sh`, then update `CLOUDFLARE_TUNNEL_AGENT_TOKEN` and redeploy.
 * **Remove the tunnel integration** — unset the `CLOUDFLARE_TUNNEL_*` variables; Doable works without a tunnel (`NO_TUNNEL=1` on bare metal, direct ports in Docker).
 
