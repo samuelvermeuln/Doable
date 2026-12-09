@@ -55,6 +55,27 @@ function injectClaudeCodeSystem(body: Record<string, unknown>): void {
   }
 }
 
+const SAMPLING_FIELDS = ["temperature", "top_p", "top_k"] as const;
+
+/** Claude 5+ models reject sampling parameters ("`temperature` is deprecated for this model"). */
+function rejectsSampling(model: unknown): boolean {
+  if (typeof model !== "string") return false;
+  const m = /claude-(?:[a-z]+-)?(\d+)/i.exec(model);
+  return !!m && Number(m[1]) >= 5;
+}
+
+/** Drop sampling fields from the body (in place). Returns true if anything was removed. */
+function stripSampling(body: Record<string, unknown>, only?: string): boolean {
+  let removed = false;
+  for (const k of SAMPLING_FIELDS) {
+    if ((only === undefined || only === k) && k in body) {
+      delete body[k];
+      removed = true;
+    }
+  }
+  return removed;
+}
+
 function buildUpstreamHeaders(
   incoming: Headers,
   def: OAuthProviderDef,
@@ -119,6 +140,7 @@ llmOauthProxyRoutes.all("/:providerId/*", async (c) => {
       try {
         const parsed = JSON.parse(body) as Record<string, unknown>;
         injectClaudeCodeSystem(parsed);
+        if (rejectsSampling(parsed.model)) stripSampling(parsed);
         body = JSON.stringify(parsed);
       } catch {
         /* not JSON — forward untouched */
@@ -153,6 +175,24 @@ llmOauthProxyRoutes.all("/:providerId/*", async (c) => {
         return c.json({ error: "OAuth login expired — reconnect this provider in AI settings" }, 401);
       }
       upstream = await doFetch(second.accessToken, second.accountId);
+    }
+    // Safety net for models we don't recognise by name: if Anthropic says a
+    // sampling field is deprecated/unsupported, drop it and retry once.
+    if (upstream.status === 400 && def.providerType === "anthropic" && body) {
+      const errText = await upstream.clone().text().catch(() => "");
+      const m = /`(temperature|top_p|top_k)`[^"]*(?:deprecated|not supported|unsupported)/i.exec(errText);
+      if (m) {
+        try {
+          const parsed = JSON.parse(body) as Record<string, unknown>;
+          if (stripSampling(parsed, m[1].toLowerCase())) {
+            body = JSON.stringify(parsed);
+            const cur = (await getAccessToken(providerId)) ?? first;
+            upstream = await doFetch(cur.accessToken, cur.accountId);
+          }
+        } catch {
+          /* keep the original 400 */
+        }
+      }
     }
   } catch (err) {
     return c.json({ error: `Upstream unreachable: ${err instanceof Error ? err.message : String(err)}` }, 502);
